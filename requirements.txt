@@ -1,8 +1,49 @@
-fastapi>=0.109.0
-uvicorn>=0.27.0
-pydantic>=2.5.0
+# =====================================================================
+# 1. CORE TELEGRAM GATEWAY PIPELINES
+# =====================================================================
 Telethon>=1.33.0
+
+# =====================================================================
+# 2. WEBRTC AUDIO TRANSMISSION NETWORKING
+# =====================================================================
+# Native WebRTC pipeline interface (latest stable version)
+#pytgcalls==2.1.0
+
+# =====================================================================
+# 3. STORAGE DATABASES ECOSYSYTEM LINKS
+# =====================================================================
+# Native multi-thread gateway for MongoDB Atlas
 pymongo>=4.6.0
+# Core DNS connection handshake tools for MongoDB +srv endpoints
 dnspython>=2.4.0
+
+# =====================================================================
+# 4. WEB SERVER & API ENDPOINTS (REQUIRED FOR MAIN_BOT.PY)
+# =====================================================================
+# Missing in old list but strictly required for API execution
+fastapi>=0.109.0
+pydantic>=2.5.0
+uvicorn>=0.27.0
+python-multipart>=0.0.9
+# .env file loading used by config.py
 python-dotenv>=1.0.0
+
+# =====================================================================
+# 5. NETWORKING & PROXIES FRAMEWORK
+# =====================================================================
+# SOCKS5 structural resolution layers handling outbound traffic
+pysocks>=1.7.1
+# TAO-style proxy DC probe (TCP CONNECT through proxy to Telegram DC2)
+python-socks>=2.4
+# Asynchronous secure request libraries
+aiohttp>=3.9.0
+certifi>=2024.2.2
+
+# =====================================================================
+# 6. MEDIA TRANSMISSION INTEGRATION COEFFICIENTS
+# =====================================================================
+cryptography>=41.0.0
+PyJWT>=2.8.0
+
 httpx>=0.27.0
+requests>=2.31.0

@@ -5,3 +5,9 @@ __pycache__/
 .venv/
 venv/
 *.log
+.web_api_token
+hot_proxies.json
+proxies.txt
+adder_watchdog_state.json
+audit_data/
+cache/
