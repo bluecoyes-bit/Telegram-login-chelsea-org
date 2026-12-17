@@ -11,3 +11,7 @@ proxies.txt
 adder_watchdog_state.json
 audit_data/
 cache/
+contact_invite_progress.json
+contact_invite_progress.tmp
+contact_invite_log.jsonl
+contact_invite_debug.log

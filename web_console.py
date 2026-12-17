@@ -3624,12 +3624,25 @@ async def api_console_delete_account(phone: str):
         raise HTTPException(status_code=503, detail="Database uninitialized")
     clean_phone = validate_phone(phone)
     try:
-        if hasattr(_db, "delete_session"):
+        # SuiteDatabase has no delete_session/source_accounts — the real
+        # removal path is remove_account_permanently (src_accounts delete).
+        deleted = False
+        if hasattr(_db, "remove_account_permanently"):
+            deleted = bool(_db.remove_account_permanently(clean_phone))
+        if not deleted and hasattr(_db, "src_accounts"):
+            # Some docs may carry the phone with a "+" prefix.
+            res = _db.src_accounts.delete_one(
+                {"phone": {"$in": [clean_phone, f"+{clean_phone}"]}})
+            deleted = res.deleted_count > 0
+        if not deleted and hasattr(_db, "delete_session"):
             _db.delete_session(clean_phone)
-        elif hasattr(_db, "source_accounts"):
-            _db.source_accounts.delete_one({"phone": clean_phone})
+            deleted = True
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Account not found")
         _audit_log("/api/console/account/delete", operation_id, "delete_account", clean_phone, "success", time.time() - start)
-        return {"status": "success", "phone": clean_phone}
+        return {"status": "success", "phone": clean_phone, "deleted": True}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Delete account failed for %s", clean_phone)
         raise HTTPException(status_code=500, detail=sanitize_error_message(e))

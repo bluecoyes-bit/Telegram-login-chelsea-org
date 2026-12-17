@@ -1037,7 +1037,17 @@ def register_suite_routes(router: APIRouter) -> None:
                     pass
         except Exception:
             pass
-        mb.db.remove_account_permanently(db_phone)
+        deleted = bool(mb.db.remove_account_permanently(db_phone))
+        if not deleted:
+            # Phone-format variants (+91... vs 91...) some docs may carry.
+            try:
+                res = mb.db.src_accounts.delete_one(
+                    {"phone": {"$in": [db_phone, f"+{db_phone}"]}})
+                deleted = res.deleted_count > 0
+            except Exception:
+                deleted = False
+        if not deleted:
+            return _err("Account remove failed — record not found", phone=db_phone)
         return _ok("Session closed and removed", phone=db_phone)
 
     @router.post("/api/console/refresh-accounts")

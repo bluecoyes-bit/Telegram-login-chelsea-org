@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Contact invites — live progress</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; background:#0d1117; color:#e6edf3; font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  header { padding:20px 28px; border-bottom:1px solid #30363d; background:#161b22; }
+  h1 { margin:0; font-size:20px; }
+  .sub { color:#8b949e; font-size:12px; margin-top:4px; }
+  .cards { display:flex; gap:12px; flex-wrap:wrap; padding:18px 28px 6px; }
+  .card { background:#161b22; border:1px solid #30363d; border-radius:10px; padding:12px 18px; min-width:110px; }
+  .card b { display:block; font-size:24px; }
+  .card span { color:#8b949e; font-size:12px; }
+  main { padding:12px 28px 40px; }
+  table { width:100%; border-collapse:collapse; background:#161b22; border:1px solid #30363d; border-radius:10px; overflow:hidden; }
+  th,td { text-align:left; padding:9px 12px; border-bottom:1px solid #21262d; vertical-align:top; }
+  th { color:#8b949e; font-weight:600; font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  tr:last-child td { border-bottom:0; }
+  .badge { display:inline-block; padding:2px 9px; border-radius:99px; font-size:11px; font-weight:700; text-transform:uppercase; }
+  .queued { background:#21262d; color:#8b949e; }
+  .running { background:#1f3a5f; color:#79c0ff; }
+  .done { background:#1b3a29; color:#56d364; }
+  .failed { background:#4a1d24; color:#ff7b72; }
+  .skipped { background:#3a2f18; color:#e3b341; }
+  .small { color:#8b949e; font-size:11px; }
+  .err { color:#ff7b72; max-width:420px; overflow-wrap:anywhere; }
+  .bar { height:6px; background:#21262d; border-radius:99px; margin:14px 28px 0; overflow:hidden; }
+  .bar > div { height:100%; background:#2f81f7; width:0; transition:width .3s; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Contact invites <span class="small">→ target group</span></h1>
+  <div class="sub" id="meta">Loading contact_invite_progress.json…</div>
+</header>
+<div class="bar"><div id="bar"></div></div>
+<div class="cards">
+  <div class="card"><b id="total_accounts">–</b><span>accounts</span></div>
+  <div class="card"><b id="done_accounts">–</b><span>done accounts</span></div>
+  <div class="card"><b id="invited_total" style="color:#56d364">–</b><span>invited</span></div>
+  <div class="card"><b id="skipped_total" style="color:#e3b341">–</b><span>skipped</span></div>
+  <div class="card"><b id="failed_total" style="color:#ff7b72">–</b><span>failed contacts</span></div>
+</div>
+<main>
+<table>
+<thead><tr><th>Account</th><th>Status</th><th>Contacts</th><th>Eligible</th><th>Invited</th><th>Skipped</th><th>Failed</th><th>Step / error</th><th>Updated</th></tr></thead>
+<tbody id="rows"><tr><td colspan="9" class="small">No data yet</td></tr></tbody>
+</table>
+</main>
+<script>
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function refresh() {
+  try {
+    const r = await fetch('contact_invite_progress.json?t=' + Date.now() + '&v=' + Math.random(), {cache:'no-store'});
+    const d = await r.json();
+    for (const k of ['total_accounts','done_accounts','invited_total','skipped_total','failed_total']) {
+      document.getElementById(k).textContent = d[k] ?? '–';
+    }
+    const pct = d.total_accounts ? Math.round((d.done_accounts / d.total_accounts) * 100) : 0;
+    document.getElementById('bar').style.width = pct + '%';
+    document.getElementById('meta').textContent =
+      'Target ' + (d.target || '') + ' · Mode ' + (d.mode || '') + (d.dry_run ? ' · DRY RUN (no invites)' : '') +
+      ' · Current ' + (d.current ? '+' + d.current : '—') +
+      ' · Started ' + (d.started || '—') + (d.finished ? ' · Finished ' + d.finished : ' · Running…');
+    const rows = (d.accounts || []).map(a => {
+      const st = a.status || 'queued';
+      return '<tr><td>+' + esc(a.phone) + '</td>' +
+        '<td><span class="badge ' + esc(st) + '">' + esc(st) + '</span></td>' +
+        '<td>' + (a.contacts ?? 0) + '</td><td>' + (a.eligible ?? 0) + '</td>' +
+        '<td>' + (a.invited ?? 0) + '</td><td>' + (a.skipped ?? 0) + '</td><td>' + (a.failed ?? 0) + '</td>' +
+        '<td class="err">' + esc(a.error || '') + '</td><td class="small">' + esc(a.updated || '') + '</td></tr>';
+    }).join('');
+    document.getElementById('rows').innerHTML = rows || '<tr><td colspan="9" class="small">No data yet</td></tr>';
+  } catch (e) {
+    document.getElementById('meta').textContent = 'Waiting for progress file… (' + e + ')';
+  }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
