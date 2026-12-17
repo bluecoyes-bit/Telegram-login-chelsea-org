@@ -1564,13 +1564,9 @@ async def shared_login_process(phone: str, login_owner: str) -> dict:
     last_error = None
 
     for attempt in range(1, max_attempts + 1):
-        # build_login_client keeps an existing lease/client for the same
-        # reservation, so attempts 1-3 reuse the SAME proxy. Only after the
-        # third failure do we release + re-reserve to rotate the proxy lease.
-        if attempt == max_attempts:
-            await session_manager.release_login(clean_phone, login_owner)
-            if not await session_manager.reserve_login(clean_phone, login_owner):
-                raise Exception("Login reservation lost during proxy rotation — phone is owned by another module. Try again later.")
+        # Every failed attempt rotates the proxy lease (see the generic
+        # except below): retrying the same dead/slow proxy three times
+        # burned the whole login while healthy proxies sat idle.
 
         client = await session_manager.build_login_client(
             clean_phone,
@@ -1649,14 +1645,16 @@ async def shared_login_process(phone: str, login_owner: str) -> dict:
             continue
         except Exception as e:
             last_error = e
-            if attempt == max_attempts:
-                await session_manager.release_login(clean_phone, login_owner)
+            # Rotate on EVERY failure: release the current lease/client and
+            # re-reserve so the next attempt builds on a different proxy.
+            await session_manager.release_login(clean_phone, login_owner)
+            if attempt < max_attempts:
                 if not await session_manager.reserve_login(clean_phone, login_owner):
                     raise Exception("Login reservation lost during proxy rotation — phone is owned by another module. Try again later.")
-            logger.warning(f"Login proxy attempt {attempt}/{max_attempts} failed. {'Rotating proxy lease' if attempt == max_attempts else 'Retrying on same proxy'}...")
+            logger.warning(f"Login proxy attempt {attempt}/{max_attempts} failed ({type(e).__name__}: {e}). Rotating proxy lease...")
             continue
 
-    logger.error(f"Strict Proxy Policy: Exhausted all {max_attempts} attempts. Last error: {str(last_error)}")
+    logger.error(f"Strict Proxy Policy: Exhausted all {max_attempts} attempts. Last error: {type(last_error).__name__}: {last_error}")
     _stats = await proxy_lease_manager.get_stats()
     raise Exception(
         f"Proxy Connection Failed! 🛑 {max_attempts} proxies try ki, sab drop. "

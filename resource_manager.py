@@ -294,6 +294,8 @@ class DashboardProxyProvider(ProxyProvider):
     def __init__(self, db=None):
         self._db = db
         self.working_proxies: List[ProxyNode] = []
+        self._probe_key: Optional[str] = None
+        self._probe_at: float = 0.0
         self.reload_from_db()
 
     @staticmethod
@@ -345,16 +347,70 @@ class DashboardProxyProvider(ProxyProvider):
             return [ln.strip() for ln in raw.splitlines() if ln.strip()]
         return []
 
+    @staticmethod
+    def _probe_node_dc5(node: ProxyNode, timeout: float = 8.0) -> Optional[float]:
+        """TCP CONNECT through the proxy to Telegram DC5. None = dead/bad-auth."""
+        try:
+            from urllib.parse import quote
+
+            from python_socks.sync import Proxy
+
+            if node.username and node.password:
+                url = (f"{node.protocol}://{quote(str(node.username), safe='')}:"
+                       f"{quote(str(node.password), safe='')}@{node.host}:{node.port}")
+            else:
+                url = f"{node.protocol}://{node.host}:{node.port}"
+            started = time.monotonic()
+            sock = Proxy.from_url(url).connect(
+                dest_host=FREE_PROXY_PROBE_DC[0], dest_port=FREE_PROXY_PROBE_DC[1], timeout=timeout)
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return (time.monotonic() - started) * 1000.0
+        except Exception:
+            return None
+
     def reload_from_db(self) -> int:
+        lines = self._setting_lines()
         nodes: List[ProxyNode] = []
         seen: Set[str] = set()
-        for idx, line in enumerate(self._setting_lines()):
+        for idx, line in enumerate(lines):
             node = self.parse_line(line, idx)
             if node and node.proxy_id not in seen:
                 seen.add(node.proxy_id)
                 nodes.append(node)
-        self.working_proxies[:] = nodes
-        return len(nodes)
+        if not nodes:
+            self.working_proxies[:] = []
+            return 0
+        # Health-probe (parallel) so leases never land on dead/bad-auth
+        # endpoints until a login burns 20s timeouts discovering them.
+        # Cached for 60s per unchanged line set (ensure_min_working calls
+        # reload on every login reserve check).
+        probe_key = "\n".join(lines)
+        if probe_key == self._probe_key and (time.time() - self._probe_at) < 60 and self.working_proxies:
+            return len(self.working_proxies)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(10, len(nodes))) as ex:
+            latencies = list(ex.map(lambda n: self._probe_node_dc5(n), nodes))
+        healthy: List[ProxyNode] = []
+        for node, latency in zip(nodes, latencies):
+            if latency is not None:
+                node.latency = float(latency)
+                healthy.append(node)
+            else:
+                logger.warning(
+                    "DashboardProxyProvider dropping unreachable custom proxy %s", node.safe_label())
+        dropped = len(nodes) - len(healthy)
+        if dropped:
+            logger.warning(
+                "DashboardProxyProvider: %d/%d custom proxies dropped (unreachable/bad-auth)",
+                dropped, len(nodes))
+        self.working_proxies[:] = healthy
+        self._probe_key = probe_key
+        self._probe_at = time.time()
+        return len(healthy)
 
     def load(self) -> List[ProxyNode]:
         return list(self.working_proxies)
