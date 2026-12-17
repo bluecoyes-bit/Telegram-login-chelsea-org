@@ -254,6 +254,18 @@ class ButtonClickRequest(BaseModel):
     def validate_phone_format(cls, v):
         return validate_phone(v)
 
+
+class RequestPeerShareRequest(BaseModel):
+    phone: str = Field(..., min_length=10, max_length=15)
+    chat_id: str = Field(..., min_length=1)
+    message_id: int = Field(..., gt=0)
+    button_id: int = Field(..., ge=0)
+    peer_ids: list[str] = Field(..., min_length=1, max_length=10)
+
+    @validator('phone')
+    def validate_phone_format(cls, v):
+        return validate_phone(v)
+
 class PaginationParams(BaseModel):
     limit: int = Field(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT)
     offset: int = Field(default=0, ge=0)
@@ -1207,6 +1219,8 @@ def _dialog_row(chat, my_id: int) -> Optional[dict]:
             "title": title,
             "username": getattr(entity, "username", None) or "",
             "type": chat_type,
+            "creator": bool(getattr(entity, "creator", False)),
+            "admin": bool(getattr(entity, "admin_rights", None) or getattr(chat, "is_admin", False)),
             "last_message": last_msg[:80] + "..." if len(last_msg) > 80 else (last_msg or "No messages"),
             "last_date": int(chat.date.timestamp()) if chat.date else 0,
             "unread_count": getattr(chat, "unread_count", 0) or 0,
@@ -1325,6 +1339,48 @@ async def api_console_dialogs(
         logger.exception("Failed to fetch dialogs for %s", clean_phone)
         raise HTTPException(status_code=500, detail=sanitize_error_message(e))
 
+def _request_peer_info(raw):
+    """Decode a ButtonTypeRequestPeer into picker metadata.
+
+    Telegram reply-keyboard 'request chat/user' buttons (Group, User,
+    Premium, Bot, Channel, Forum ...) are NOT plain text buttons: the
+    client must open a peer picker and answer with
+    messages.SendBotRequestedPeer. Dropping this metadata forced the
+    dashboard to send the button label as text, which the bot ignores.
+    """
+    try:
+        btype = getattr(raw, "type", None) or raw
+        if type(btype).__name__ not in ("ButtonTypeRequestPeer", "InputButtonTypeRequestPeer"):
+            # Telethon wraps reply buttons: raw may be KeyboardButton itself.
+            return None
+        button_id = int(getattr(btype, "button_id", 0) or 0)
+        peer_type = getattr(btype, "peer_type", None)
+        pt_name = type(peer_type).__name__ if peer_type else ""
+        kind = "chat"
+        if "Broadcast" in pt_name:
+            kind = "broadcast"
+        elif "User" in pt_name:
+            kind = "user"
+        max_quantity = int(getattr(btype, "max_quantity", 1) or 1)
+        forum = bool(getattr(peer_type, "forum", False)) if peer_type else False
+        bot_only = bool(getattr(peer_type, "bot", False)) if peer_type else False
+        premium_only = bool(getattr(peer_type, "premium", False)) if peer_type else False
+        # "My Group/Channel/Forum" buttons set creator=True: only chats
+        # where the account is creator/admin may be shared.
+        creator_only = bool(getattr(peer_type, "creator", False)) if peer_type else False
+        return {
+            "button_id": button_id,
+            "peer_kind": kind,
+            "max_quantity": max_quantity,
+            "forum": forum,
+            "bot": bot_only,
+            "premium": premium_only,
+            "creator": creator_only,
+        }
+    except Exception:
+        return None
+
+
 def _message_buttons(msg):
     """Inline keyboards stay on the message. Reply keyboards are the bot's button replies."""
     try:
@@ -1346,13 +1402,23 @@ def _message_buttons(msg):
                 url = str(getattr(btn, "url", None) or getattr(raw, "url", None) or "")
                 if not text and not url:
                     continue
-                if url:
+                # Request-peer buttons can hide on either wrapper level:
+                # Telethon's MessageButton.button is the TL KeyboardButton,
+                # whose .type holds ButtonTypeRequestPeer; the wrapper
+                # itself may also carry .type in some versions.
+                rp = _request_peer_info(raw) or _request_peer_info(btn)
+                if rp is not None:
+                    button_kind = "request_peer"
+                elif url:
                     button_kind = "url"
                 elif markup_kind == "reply":
                     button_kind = "reply"
                 else:
                     button_kind = "callback"
-                built.append({"text": (text or url)[:80], "kind": button_kind, "url": url[:500]})
+                entry = {"text": (text or url)[:80], "kind": button_kind, "url": url[:500]}
+                if rp is not None:
+                    entry["request_peer"] = rp
+                built.append(entry)
             if built:
                 rows.append(built[:8])
         return markup_kind, rows[:12]
@@ -1875,6 +1941,50 @@ async def api_console_captcha_link(req: CaptchaLinkRequest):
         _audit_log("/api/console/captcha-link", operation_id, "captcha_link", clean_phone, "error", time.time() - start, type(e).__name__)
         logger.exception("Captcha link failed for %s", clean_phone)
         raise HTTPException(status_code=500, detail=sanitize_error_message(e))
+
+@console_router.post("/api/console/request-peer-share")
+async def api_console_request_peer_share(req: RequestPeerShareRequest):
+    """Answer a reply-keyboard request-chat/user button (Group/User/Bot/
+    Channel/Forum pickers) the way Telegram Web does: the user picks a
+    peer in the UI, then we call messages.SendBotRequestedPeer."""
+    operation_id = uuid.uuid4().hex
+    start = time.time()
+    global _db
+    if not _db:
+        raise HTTPException(status_code=503, detail="Database uninitialized")
+    clean_phone = validate_phone(req.phone)
+    chat_id = validate_chat_id(req.chat_id)
+    try:
+        from telethon.tl import functions as tl_functions
+        from telethon.tl import types as tl_types
+
+        async with managed_web_session(clean_phone) as (client, _):
+            bot_peer = await resolve_peer(client, chat_id)
+            input_peers = []
+            for pid in req.peer_ids:
+                entity = await resolve_peer(client, str(pid))
+                input_peers.append(await client.get_input_entity(entity))
+            result = await client(
+                tl_functions.messages.SendBotRequestedPeerRequest(
+                    peer=bot_peer,
+                    button_id=int(req.button_id),
+                    requested_peers=input_peers,
+                    msg_id=int(req.message_id),
+                )
+            )
+            _audit_log("/api/console/request-peer-share", operation_id, "request_peer_share", clean_phone, "success", time.time() - start)
+            return {"status": "success", "shared": len(input_peers),
+                    "updates_type": type(result).__name__ if result else ""}
+    except HTTPException:
+        raise
+    except PermissionError as e:
+        _audit_log("/api/console/request-peer-share", operation_id, "request_peer_share", clean_phone, "error_session_unavailable", time.time() - start, "SESSION_UNAVAILABLE")
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        _audit_log("/api/console/request-peer-share", operation_id, "request_peer_share", clean_phone, "error", time.time() - start, type(e).__name__)
+        logger.exception("Request-peer share failed for %s", clean_phone)
+        raise HTTPException(status_code=500, detail=sanitize_error_message(e))
+
 
 @console_router.post("/api/console/button-click")
 async def api_console_button_click(req: ButtonClickRequest):
