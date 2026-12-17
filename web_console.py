@@ -1365,9 +1365,13 @@ def _request_peer_info(raw):
         forum = bool(getattr(peer_type, "forum", False)) if peer_type else False
         bot_only = bool(getattr(peer_type, "bot", False)) if peer_type else False
         premium_only = bool(getattr(peer_type, "premium", False)) if peer_type else False
-        # "My Group/Channel/Forum" buttons set creator=True: only chats
-        # where the account is creator/admin may be shared.
+        # "My Group/Channel/Forum" buttons do NOT set creator=True (live
+        # probe: creator=false on both). Their discriminator is a
+        # non-null user_admin_rights object: only chats where the
+        # account is creator/admin may be shared. Plain Group/Channel
+        # buttons have user_admin_rights=null (all chats).
         creator_only = bool(getattr(peer_type, "creator", False)) if peer_type else False
+        admin_only = bool(getattr(peer_type, "user_admin_rights", None)) if peer_type else False
         return {
             "button_id": button_id,
             "peer_kind": kind,
@@ -1376,6 +1380,7 @@ def _request_peer_info(raw):
             "bot": bot_only,
             "premium": premium_only,
             "creator": creator_only,
+            "admin_only": admin_only or creator_only,
         }
     except Exception:
         return None
@@ -1941,6 +1946,94 @@ async def api_console_captcha_link(req: CaptchaLinkRequest):
         _audit_log("/api/console/captcha-link", operation_id, "captcha_link", clean_phone, "error", time.time() - start, type(e).__name__)
         logger.exception("Captcha link failed for %s", clean_phone)
         raise HTTPException(status_code=500, detail=sanitize_error_message(e))
+
+@console_router.get("/api/console/picker-candidates/{phone}")
+async def api_console_picker_candidates(phone: str):
+    """Role-enriched dialog list for request-peer pickers.
+
+    Plain dialogs rows carry no reliable creator/admin flag for channels
+    (entity.creator is False even for members), so `My Group/Channel/
+    Forum` filtering needs the real participant role. We fetch the
+    admins list per group/channel dialog and mark is_admin/is_creator
+    for the current user. Bounded: first 60 group/channel dialogs,
+    per-dialog failures degrade to member (never crash the picker).
+    """
+    global _db
+    if not _db:
+        raise HTTPException(status_code=503, detail="Database uninitialized")
+    clean_phone = validate_phone(phone)
+    try:
+        from telethon.tl.types import (
+            ChannelParticipantAdmin,
+            ChannelParticipantCreator,
+            ChannelParticipantsAdmins,
+            ChatParticipantAdmin,
+            ChatParticipantCreator,
+        )
+
+        async with managed_web_session(clean_phone) as (client, _):
+            me = await client.get_me()
+            my_id = me.id if me else 0
+            all_dialogs = await client.get_dialogs(limit=500)
+
+            async def _role_for(ent, etype):
+                try:
+                    if etype == "Channel":
+                        admins = await asyncio.wait_for(
+                            client.get_participants(ent, filter=ChannelParticipantsAdmins(), limit=200),
+                            timeout=8,
+                        )
+                        for u in admins or []:
+                            if u.id == my_id:
+                                part = getattr(u, "participant", None)
+                                return "owner" if isinstance(part, ChannelParticipantCreator) else "admin"
+                        return "member"
+                    if etype == "Chat":
+                        from telethon.tl.functions.messages import GetFullChatRequest as _GFC
+                        full = await asyncio.wait_for(client(_GFC(chat_id=ent.id)), timeout=8)
+                        for part in getattr(getattr(full.full_chat, "participants", None), "participants", []) or []:
+                            if getattr(part, "user_id", None) == my_id:
+                                return "owner" if isinstance(part, ChatParticipantCreator) else ("admin" if isinstance(part, ChatParticipantAdmin) else "member")
+                        return "member"
+                except Exception:
+                    return "member"
+                return "member"
+
+            gc_dialogs = []
+            for chat in all_dialogs:
+                ent = getattr(chat, "entity", None)
+                etype = type(ent).__name__ if ent else ""
+                if not (getattr(ent, "megagroup", False) or getattr(ent, "broadcast", False) or etype == "Chat"):
+                    continue
+                gc_dialogs.append((chat, ent, etype))
+                if len(gc_dialogs) >= 60:
+                    break
+
+            # Parallel role checks (bounded) — sequential took ~90s under
+            # session-queue contention and left the picker spinning.
+            sem = asyncio.Semaphore(6)
+
+            async def _checked(item):
+                chat, ent, etype = item
+                async with sem:
+                    role = await _role_for(ent, etype)
+                row = _dialog_row(chat, my_id) or {}
+                row["role"] = role
+                row["is_admin"] = role in ("admin", "owner")
+                row["is_creator"] = role == "owner"
+                return row
+
+            rows = await asyncio.gather(*[_checked(it) for it in gc_dialogs], return_exceptions=True)
+            rows = [r for r in rows if isinstance(r, dict)]
+            return {"status": "success", "phone": clean_phone, "candidates": rows, "total": len(rows)}
+    except HTTPException:
+        raise
+    except PermissionError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        logger.exception("Picker candidates failed for %s", clean_phone)
+        raise HTTPException(status_code=500, detail=sanitize_error_message(e))
+
 
 @console_router.post("/api/console/request-peer-share")
 async def api_console_request_peer_share(req: RequestPeerShareRequest):
