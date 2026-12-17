@@ -474,9 +474,11 @@ def register_suite_routes(router: APIRouter) -> None:
     async def suite_auditor(body: AuditorBody):
         mb = _mb()
         if body.paused:
+            mb.CONFIG["AUDITOR_ENABLED"] = False
             await mb.GLOBAL.set_health_check(False)
             mb.stop_auditor()
             return _ok("Auditor paused", auditor="paused")
+        mb.CONFIG["AUDITOR_ENABLED"] = True
         await mb.GLOBAL.set_health_check(True)
         mb.start_auditor()  # internally deferred while an operation owns the pool
         op_running = any(

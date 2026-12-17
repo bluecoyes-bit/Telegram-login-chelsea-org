@@ -2221,6 +2221,7 @@ async def centralized_ui_router(event) -> None:
         )
 
     elif route == "diag_pause_auditor":
+        CONFIG["AUDITOR_ENABLED"] = False
         await GLOBAL.set_health_check(False)
         stop_auditor()  # actually cancel the background auditor + recovery tasks
         logger.warning("🛑 Auditor paused via UI.")
@@ -2228,6 +2229,7 @@ async def centralized_ui_router(event) -> None:
         await event.answer()
 
     elif route == "diag_resume_auditor":
+        CONFIG["AUDITOR_ENABLED"] = True
         await GLOBAL.set_health_check(True)
         start_auditor()  # actually restart the background auditor + recovery tasks
         logger.info("✅ Auditor resumed via UI.")
@@ -2931,6 +2933,7 @@ async def global_health_scan_router(event) -> None:
 async def turn_off_health_cmd(event) -> None:
     if not is_admin(event.sender_id):
         return
+    CONFIG["AUDITOR_ENABLED"] = False
     await GLOBAL.set_health_check(False)
     stop_auditor()  # actually cancel the background auditor + recovery tasks
     logger.warning("🛑 Admin disabled health auditor.")
@@ -2941,6 +2944,7 @@ async def turn_off_health_cmd(event) -> None:
 async def turn_on_health_cmd(event) -> None:
     if not is_admin(event.sender_id):
         return
+    CONFIG["AUDITOR_ENABLED"] = True
     await GLOBAL.set_health_check(True)
     start_auditor()  # actually restart the background auditor + recovery tasks
     logger.info("✅ Admin enabled health auditor.")
