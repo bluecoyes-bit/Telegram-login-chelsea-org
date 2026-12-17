@@ -29,7 +29,7 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 from telethon import TelegramClient
 from telethon.errors import (
@@ -329,9 +329,87 @@ class Verify2FAReq(BaseModel):
     password: str
 
 
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>telegram-login-chelsea — Service Dashboard</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f1419;color:#e6edf3;margin:0;padding:32px 16px}
+  .wrap{max-width:760px;margin:0 auto}
+  h1{font-size:24px;margin:0 0 4px}
+  .sub{color:#8b98a5;margin:0 0 24px}
+  .card{background:#1b2733;border:1px solid #2f3b47;border-radius:12px;padding:20px;margin-bottom:16px}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#3fb950;margin-right:8px}
+  .dot.bad{background:#f85149}
+  code{background:#0d1117;padding:2px 6px;border-radius:6px}
+  table{width:100%;border-collapse:collapse}
+  td,th{padding:8px 6px;border-bottom:1px solid #2f3b47;text-align:left;font-size:14px}
+  input{background:#0d1117;color:#e6edf3;border:1px solid #2f3b47;border-radius:8px;padding:10px;width:260px;max-width:100%}
+  button{background:#1f6feb;color:#fff;border:0;border-radius:8px;padding:10px 16px;cursor:pointer}
+  pre{background:#0d1117;border-radius:8px;padding:12px;overflow:auto}
+  a{color:#58a6ff}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>telegram-login-chelsea</h1>
+  <p class="sub">MTProto Telegram login service for the cb-football web app. This is an API service — the web app calls it via <code>TELEGRAM_BOT_URL</code>.</p>
+
+  <div class="card">
+    <div><span id="dot" class="dot bad"></span><strong id="status">checking&hellip;</strong></div>
+    <p style="margin:12px 0 0">Health: <code>/health</code> &middot; API docs: <a href="/docs">/docs</a> &middot; Root JSON: <a href="/">/</a></p>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">Session checker</h3>
+    <input id="phone" placeholder="+919876543210">
+    <button id="check">Check session</button>
+    <pre id="out" hidden></pre>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">Endpoints</h3>
+    <table>
+      <tr><th>Method</th><th>Path</th><th>Purpose</th></tr>
+      <tr><td>GET</td><td><code>/session/{phone}</code></td><td>active / expired / pending_otp / not_found</td></tr>
+      <tr><td>POST</td><td><code>/login</code></td><td>Send OTP code to a phone number</td></tr>
+      <tr><td>POST</td><td><code>/verify</code></td><td>Verify OTP (or <code>2fa_required</code>)</td></tr>
+      <tr><td>POST</td><td><code>/verify_2fa</code></td><td>Complete login with cloud password</td></tr>
+      <tr><td>DELETE</td><td><code>/session/{phone}</code></td><td>Disconnect a session</td></tr>
+    </table>
+    <p style="color:#8b98a5">OTP login isn&rsquo;t offered from this page on purpose &mdash; logins happen inside the cb-football web app.</p>
+  </div>
+</div>
+<script>
+  const dot=document.getElementById('dot'), st=document.getElementById('status');
+  fetch('/health').then(r=>r.json()).then(j=>{
+    if(j.status==='healthy'){dot.classList.remove('bad');st.textContent='Service online';}
+    else{st.textContent='Unexpected health response';}
+  }).catch(()=>{st.textContent='Service unreachable';});
+  document.getElementById('check').onclick=async()=>{
+    const phone=document.getElementById('phone').value.trim();
+    const out=document.getElementById('out'); out.hidden=false; out.textContent='checking...';
+    try{
+      const r=await fetch('/session/'+encodeURIComponent(phone));
+      out.textContent='HTTP '+r.status+'\\n'+JSON.stringify(await r.json(),null,2);
+    }catch(e){ out.textContent='Request failed: '+e; }
+  };
+</script>
+</body>
+</html>
+"""
+
+
 @app.get("/")
 async def root():
-    return {"status": "online", "service": "telegram-login-chelsea"}
+    return {"status": "online", "service": "telegram-login-chelsea", "dashboard": "/dashboard"}
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+async def dashboard():
+    return DASHBOARD_HTML
 
 
 @app.get("/health")
