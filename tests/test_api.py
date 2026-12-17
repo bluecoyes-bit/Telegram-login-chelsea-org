@@ -25,6 +25,21 @@ def test_root_online():
     assert r.json()["status"] == "online"
 
 
+def test_existing_frontend_dashboard_served():
+    r = client.get("/dashboard/")
+    assert r.status_code == 200
+    assert "TG Gateway" in r.text
+    js = client.get("/dashboard/app.js")
+    assert js.status_code == 200
+    assert len(js.text) > 10000
+
+
+def test_web_config_js():
+    r = client.get("/web-config.js")
+    assert r.status_code == 200
+    assert "__WEB_API_TOKEN__" in r.text
+
+
 def test_health():
     r = client.get("/health")
     assert r.status_code == 200

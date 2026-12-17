@@ -24,12 +24,14 @@ import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from telethon import TelegramClient
 from telethon.errors import (
@@ -331,7 +333,22 @@ class Verify2FAReq(BaseModel):
 
 @app.get("/")
 async def root():
-    return {"status": "online", "service": "telegram-login-chelsea"}
+    return {"status": "online", "service": "telegram-login-chelsea", "dashboard": "/dashboard/"}
+
+
+@app.get("/web-config.js", include_in_schema=False)
+@app.get("/dashboard/config.js", include_in_schema=False)
+async def web_config_js():
+    """The existing TG Gateway frontend reads its API token from here.
+
+    This login service has no suite console token, so it serves an
+    empty token (same-origin script tag must not 404).
+    """
+    return Response(
+        'window.__WEB_API_TOKEN__="";',
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/health")
@@ -483,6 +500,26 @@ async def logout(phone: str):
         asyncio.create_task(_notify_disconnected(digits))
         return {"status": "logged_out"}
     return _api_error(404, "No session found")
+
+
+# ── Existing TG Gateway frontend (frontend/dist, copied from Bot-master) ──
+# Served at /dashboard/ exactly like the suite bot does. Mounted last so
+# it cannot shadow the API routes above.
+WEB_VIEW_DIR = Path(__file__).resolve().parent / "frontend" / "dist"
+
+
+class _NoCacheStaticFiles(StaticFiles):
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
+
+if WEB_VIEW_DIR.is_dir():
+    app.mount("/dashboard", _NoCacheStaticFiles(directory=str(WEB_VIEW_DIR), html=True), name="dashboard")
+else:
+    logger.warning("frontend/dist is missing — /dashboard will 404")
 
 
 if __name__ == "__main__":

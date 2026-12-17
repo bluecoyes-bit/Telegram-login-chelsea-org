@@ -17,6 +17,14 @@ verifies them and completes 2FA via Telethon.
 | `POST /verify_2fa` | Submit the cloud password | `{"status": "ok"}` |
 | `DELETE /session/{phone}` | Disconnect a session (extra) | `{"status": "logged_out" \| "cancelled"}` |
 | `GET /health` | Healthcheck | `{"status": "healthy"}` |
+| `GET /dashboard/` | Existing TG Gateway frontend (static build in `frontend/dist/`) | HTML |
+
+The `/dashboard/` frontend is the existing build copied from the
+Bot-master suite. Note its data panels call suite console APIs
+(`/console/api/*`) — those live in the Bot-master service, not in this
+login API, so panels that need account/campaign data only work when
+this frontend is served by the suite bot. The login endpoints above
+are fully served by this service.
 
 Errors return `{"error": "...", "detail": "..."}` with HTTP 400 for
 invalid code/password, 429 on Telegram flood-wait, 408 on connect
