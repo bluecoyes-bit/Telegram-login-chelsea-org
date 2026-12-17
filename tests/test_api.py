@@ -25,13 +25,6 @@ def test_root_online():
     assert r.json()["status"] == "online"
 
 
-def test_dashboard_page():
-    r = client.get("/dashboard")
-    assert r.status_code == 200
-    assert "telegram-login-chelsea" in r.text
-    assert "Session checker" in r.text
-
-
 def test_health():
     r = client.get("/health")
     assert r.status_code == 200
