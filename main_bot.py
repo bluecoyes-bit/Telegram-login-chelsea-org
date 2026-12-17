@@ -1721,8 +1721,7 @@ async def master_start_panel(event) -> None:
 # 3. CENTRALIZED UI ROUTER
 # ──────────────────────────────────────────────
 
-@bot.on(events.CallbackQuery)
-async def centralized_ui_router(event) -> None:
+async def _centralized_ui_router_inner(event) -> None:
     if not is_admin(event.sender_id):
         await event.answer("Access Denied.", alert=True)
         return
@@ -2240,6 +2239,20 @@ async def centralized_ui_router(event) -> None:
     # ── NO-OP ──
     elif route == "noop":
         await event.answer()
+
+
+@bot.on(events.CallbackQuery)
+async def centralized_ui_router(event) -> None:
+    """Safety wrapper: a failing branch must never swallow the click
+    silently (button spins forever / nothing appears to happen)."""
+    try:
+        await _centralized_ui_router_inner(event)
+    except Exception as e:
+        logger.exception("Inline button route failed: %s", e)
+        try:
+            await event.answer(f"Error: {e}"[:180], alert=True)
+        except Exception:
+            pass
 
 
 # ──────────────────────────────────────────────
@@ -4287,13 +4300,29 @@ async def lifespan(app: FastAPI):
 
     # 1. Initialize and start Telethon Bot on Uvicorn's active event loop.
     #    Bot pair comes from the rotating seed pool (no env API_ID/API_HASH).
-    logger.info("Starting Telethon Bot on active Uvicorn event loop...")
-    _bot_pair = await asyncio.to_thread(db.peek_api_pair)
-    if not _bot_pair or not _bot_pair.get("api_id") or not _bot_pair.get("api_hash"):
-        raise RuntimeError("No seed API pair available for the suite bot client")
-    real_bot = bot.initialize(
-        StringSession(), int(_bot_pair["api_id"]), str(_bot_pair["api_hash"]))
-    await real_bot.start(bot_token=CONFIG["BOT_TOKEN"])
+    #    Only ONE instance may poll the bot token: two polling instances
+    #    (local + Render) each receive the same /start update and reply
+    #    twice. Render (RENDER=true) therefore defaults to bot-polling
+    #    OFF — dashboard/APIs/engines still run, Telegram bot commands are
+    #    answered by the local primary instance. Force with
+    #    RUN_TELEGRAM_BOT=true/false either way.
+    _run_bot_env = os.environ.get("RUN_TELEGRAM_BOT")
+    if _run_bot_env is None:
+        _run_bot = not os.environ.get("RENDER")
+    else:
+        _run_bot = _run_bot_env.strip().lower() in ("true", "1", "yes", "on")
+    real_bot = None
+    if _run_bot:
+        logger.info("Starting Telethon Bot on active Uvicorn event loop...")
+        _bot_pair = await asyncio.to_thread(db.peek_api_pair)
+        if not _bot_pair or not _bot_pair.get("api_id") or not _bot_pair.get("api_hash"):
+            raise RuntimeError("No seed API pair available for the suite bot client")
+        real_bot = bot.initialize(
+            StringSession(), int(_bot_pair["api_id"]), str(_bot_pair["api_hash"]))
+        await real_bot.start(bot_token=CONFIG["BOT_TOKEN"])
+    else:
+        logger.info("Telegram bot polling DISABLED on this instance "
+                    "(RUN_TELEGRAM_BOT=false / Render secondary) — dashboard and APIs only, no duplicate /start replies.")
 
     # 2. Start Proxy Lease Manager and Account Lease Manager
     logger.info("Starting ProxyLeaseManager (Auto-Reaper active)...")
@@ -4384,7 +4413,8 @@ async def lifespan(app: FastAPI):
     db.close()
 
     # 7) DISCONNECT BOT
-    await real_bot.disconnect()
+    if real_bot is not None:
+        await real_bot.disconnect()
     logger.info("Shutdown complete.")
 
 
@@ -4398,14 +4428,6 @@ app.include_router(console_router, include_in_schema=False)
 # Initialize web_console with db and session_manager references
 init_console_db(db)
 init_console_session_manager(session_manager)
-
-# Audit panel API (/api/audit/*) — router existed but was never mounted.
-try:
-    from audit.api import install_audit
-
-    install_audit(app, db, session_manager, proxy_lease_manager)
-except Exception as _audit_exc:  # never block startup on the audit panel
-    logger.warning(f"Audit API mount failed: {_audit_exc}")
 
 @app.get("/")
 async def root_health_check():

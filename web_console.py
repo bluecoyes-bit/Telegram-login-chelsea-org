@@ -1029,13 +1029,16 @@ async def api_console_send_message(req: SendMessageRequest):
             if not content:
                 _audit_log("/api/console/send", operation_id, "send_message", clean_phone, "error_empty_message", time.time() - start, "VALIDATION_ERROR")
                 raise HTTPException(status_code=400, detail="Message text is empty")
+            sent_id = None
             if req.edit_id and str(req.edit_id).strip():
                 await client.edit_message(target_id, int(req.edit_id), content)
+                sent_id = int(req.edit_id)
             else:
                 reply_to_id = int(req.reply_to) if req.reply_to and str(req.reply_to).strip() else None
-                await client.send_message(target_id, content, reply_to=reply_to_id)
+                sent = await client.send_message(target_id, content, reply_to=reply_to_id)
+                sent_id = getattr(sent, "id", None)
             _audit_log("/api/console/send", operation_id, "send_message", clean_phone, "success", time.time() - start)
-            return {"status": "success"}
+            return {"status": "success", "id": sent_id, "message_id": sent_id}
     except HTTPException:
         raise
     except PermissionError as e:
@@ -1834,6 +1837,10 @@ async def api_console_messages(
                     stop_previews = True
 
             if preview_slots:
+                # Cap inline previews to the newest few: downloading every
+                # photo/video in a 40-msg batch held the whole response
+                # hostage (slow chat open). Rest load lazily via /media.
+                preview_slots = preview_slots[-6:]
                 await asyncio.gather(*(_fill_preview(index, message) for index, message in preview_slots))
 
             oldest = messages[-1].id if messages else 0
@@ -1907,6 +1914,12 @@ async def api_console_button_click(req: ButtonClickRequest):
             found = await client.get_messages(resolved_peer, ids=req.message_id)
             if isinstance(found, list):
                 found = found[0] if found else None
+            if not found or not getattr(found, "buttons", None):
+                # Stale id (message edited/deleted, or bot replaced the
+                # keyboard): fall back to the newest message that still
+                # carries buttons instead of dead-ending the click.
+                recent = await client.get_messages(resolved_peer, limit=20)
+                found = next((m for m in (recent or []) if getattr(m, "buttons", None)), None)
             if not found or not getattr(found, "buttons", None):
                 raise HTTPException(status_code=404, detail="Button message not found")
             result = await found.click(req.row, req.col)
