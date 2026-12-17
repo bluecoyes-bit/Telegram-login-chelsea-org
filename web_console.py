@@ -1654,8 +1654,11 @@ async def api_console_messages(
             stop_previews = False
 
             for msg in reversed(messages):
+                # Canonical row (shared with live SSE) — history and live
+                # events must never diverge in shape.
+                row = serialize_message(msg, clean_phone, chat_id)
                 markup_kind, button_rows = _message_buttons(msg)
-                service = isinstance(msg, MessageService) or type(msg).__name__ == "MessageService"
+                service = row["service"]
                 if not msg.message and not msg.media and not button_rows and not service:
                     continue
                 text = str(msg.message or "").strip()
@@ -1779,33 +1782,7 @@ async def api_console_messages(
                 reply_header = getattr(msg, "reply_to", None)
                 reply_to_id = getattr(msg, "reply_to_msg_id", None) or getattr(reply_header, "reply_to_msg_id", None)
 
-                messages_payload.append({
-                    "id": msg.id,
-                    "text": text,
-                    "time": time_node,
-                    "date": int(msg.date.timestamp()) if msg.date else 0,
-                    "is_self": msg.out,
-                    "outgoing": msg.out,
-                    "media_type": media_type,
-                    "media": media_data,
-                    "sender_name": sender_name.strip(),
-                    "buttons": button_rows,
-                    "markup": markup_kind,
-                    "links": _message_links(msg),
-                    "entities": _serialize_entities(msg),
-                    "reactions": _serialize_reactions(msg),
-                    "poll": _serialize_poll(msg),
-                    "webpage": _serialize_webpage(msg),
-                    "edit_date": int(msg.edit_date.timestamp()) if getattr(msg, "edit_date", None) else 0,
-                    "edited": bool(getattr(msg, "edit_date", None)),
-                    "views": int(getattr(msg, "views", 0) or 0),
-                    "forward_from": forward_from,
-                    "reply_to_msg_id": reply_to_id,
-                    "reply_to_sender": sender_name.strip() if reply_to_id else "",
-                    "reply_to_text": "",
-                    "service": service,
-                    "call": _call_details(msg),
-                })
+                messages_payload.append(row)
                 if media_data and media_data.get("preview") and media_type in ("photo", "video", "file", "gif", "sticker"):
                     preview_slots.append((len(messages_payload) - 1, msg))
                 if "verify you are a human" in text.lower():
@@ -4429,6 +4406,116 @@ async def api_console_sessions(phone: str):
         raise HTTPException(status_code=500, detail=sanitize_error_message(e))
 
 
+def serialize_message(msg, clean_phone: str, chat_id: str) -> dict:
+    """One canonical message row for chat-history AND live SSE events.
+
+    Keeps buttons/entities/media identical everywhere so a live bot
+    reply never clobbers the richer history row (or vice versa).
+    """
+    markup_kind, button_rows = _message_buttons(msg)
+    service = isinstance(msg, MessageService) or type(msg).__name__ == "MessageService"
+    text = str(getattr(msg, "message", "") or "").strip()
+    ist_date = msg.date + datetime.timedelta(hours=5, minutes=30) if getattr(msg, "date", None) else None
+    time_node = ist_date.strftime("%H:%M") if ist_date else ""
+    media_type = "text"
+    media_data = None
+    is_round = False
+    is_gif = False
+    is_sticker = False
+
+    if getattr(msg, "media", None):
+        if isinstance(msg.media, MessageMediaPhoto):
+            media_type = "photo"
+            media_data = {"type": "photo", "url": None, "preview": True, "caption": text or ""}
+        elif isinstance(msg.media, MessageMediaDocument):
+            doc = msg.media.document
+            attrs = doc.attributes
+            file_name = "Document"
+            is_voice = False
+            is_video = False
+            size = doc.size
+            duration = 0
+            for attr in attrs:
+                if isinstance(attr, DocumentAttributeFilename):
+                    file_name = attr.file_name
+                elif isinstance(attr, DocumentAttributeAudio):
+                    is_voice = attr.voice
+                    duration = attr.duration
+                elif isinstance(attr, DocumentAttributeVideo):
+                    is_video = True
+                    duration = attr.duration
+                    is_round = bool(getattr(attr, "round_message", False))
+                elif isinstance(attr, DocumentAttributeAnimated):
+                    is_gif = True
+                elif isinstance(attr, DocumentAttributeSticker):
+                    is_sticker = True
+            if is_sticker:
+                media_type = "sticker"
+                media_data = {"type": "sticker", "filename": file_name, "size": f"{size // 1024} KB", "url": None, "preview": True}
+            elif is_gif:
+                media_type = "gif"
+                media_data = {"type": "gif", "filename": file_name, "size": f"{size // 1024} KB", "url": None, "preview": True}
+            elif is_voice:
+                media_type = "audio"
+                media_data = {"type": "audio", "filename": file_name, "size": f"{size // 1024} KB", "duration": duration, "url": None, "preview": True, "voice": True}
+            elif is_video:
+                media_type = "video"
+                media_data = {"type": "video", "filename": file_name, "size": f"{size // 1024} KB", "duration": duration, "url": None, "preview": True, "round": is_round}
+            else:
+                media_type = "file"
+                media_data = {"type": "file", "filename": file_name, "size": f"{size // 1024} KB", "url": None, "preview": True}
+        elif isinstance(msg.media, MessageMediaWebPage):
+            media_type = "link"
+            page = getattr(msg.media, "webpage", None)
+            media_data = {"type": "link", "url": getattr(page, "url", None), "title": getattr(page, "title", None)}
+        else:
+            media_type = "document"
+            media_data = {"type": "document", "url": None}
+
+    if media_data is not None:
+        media_data["stream_url"] = f"/api/console/media/{clean_phone}/{chat_id}/{msg.id}"
+        media_data["stripped_thumb"] = _stripped_thumb_b64(msg.media)
+
+    sender_name = "User"
+    if getattr(msg, "sender", None):
+        sender_name = getattr(msg.sender, "first_name", "") or getattr(msg.sender, "title", "User")
+
+    fwd = getattr(msg, "fwd_from", None)
+    forward_from = None
+    if fwd is not None:
+        forward_from = getattr(fwd, "from_name", None) or str(getattr(fwd, "from_id", "") or "") or "Forwarded"
+    reply_header = getattr(msg, "reply_to", None)
+    reply_to_id = getattr(msg, "reply_to_msg_id", None) or getattr(reply_header, "reply_to_msg_id", None)
+
+    return {
+        "id": msg.id,
+        "text": text,
+        "time": time_node,
+        "date": int(msg.date.timestamp()) if getattr(msg, "date", None) else 0,
+        "is_self": bool(getattr(msg, "out", False)),
+        "outgoing": bool(getattr(msg, "out", False)),
+        "media_type": media_type,
+        "media": media_data,
+        "sender_name": str(sender_name).strip(),
+        "buttons": button_rows,
+        "markup": markup_kind,
+        "links": _message_links(msg),
+        "entities": _serialize_entities(msg),
+        "reactions": _serialize_reactions(msg),
+        "poll": _serialize_poll(msg),
+        "webpage": _serialize_webpage(msg),
+        "edit_date": int(msg.edit_date.timestamp()) if getattr(msg, "edit_date", None) else 0,
+        "edited": bool(getattr(msg, "edit_date", None)),
+        "views": int(getattr(msg, "views", 0) or 0),
+        "forward_from": forward_from,
+        "reply_to_msg_id": reply_to_id,
+        "reply_to_sender": str(sender_name).strip() if reply_to_id else "",
+        "reply_to_text": "",
+        "service": service,
+        "call": _call_details(msg),
+    }
+
+
 @console_router.get("/api/console/events/{phone}")
 async def api_console_events(
     phone: str,
@@ -4457,13 +4544,20 @@ async def api_console_events(
                                 mid = int(getattr(msg, "id", 0) or 0)
                                 if last_min and mid <= last_min:
                                     continue
-                                batch.append({
-                                    "id": mid,
-                                    "text": str(getattr(msg, "message", "") or ""),
-                                    "date": int(msg.date.timestamp()) if getattr(msg, "date", None) else 0,
-                                    "outgoing": bool(getattr(msg, "out", False)),
-                                    "sender_name": str(getattr(getattr(msg, "sender", None), "first_name", "") or getattr(getattr(msg, "sender", None), "title", "") or "User"),
-                                })
+                                # Full shape (same as chat-history rows) so live
+                                # bot replies keep buttons/entities/media instead
+                                # of thin rows clobbering the thread.
+                                try:
+                                    row = serialize_message(msg, clean_phone, watch)
+                                except Exception:
+                                    row = {
+                                        "id": mid,
+                                        "text": str(getattr(msg, "message", "") or ""),
+                                        "date": int(msg.date.timestamp()) if getattr(msg, "date", None) else 0,
+                                        "outgoing": bool(getattr(msg, "out", False)),
+                                        "sender_name": str(getattr(getattr(msg, "sender", None), "first_name", "") or getattr(getattr(msg, "sender", None), "title", "") or "User"),
+                                    }
+                                batch.append(row)
                                 if mid > last_min:
                                     last_min = mid
                             payload["messages"] = batch
