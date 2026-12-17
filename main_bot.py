@@ -442,8 +442,9 @@ class GlobalState:
         self._status_bar_expires: float = 0.0
         self._status_bar_ttl: int = 30
 
-        # Health check flag
-        self.health_check_active: bool = True
+        # Health check flag — follows AUDITOR_ENABLED so startup reporting
+        # matches whether the auditor task actually runs (default: off).
+        self.health_check_active: bool = bool(CONFIG.get("AUDITOR_ENABLED", False))
 
         # Live monitor task (/live real-time console)
         self._live_task: Optional[asyncio.Task] = None

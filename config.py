@@ -296,7 +296,7 @@ CONFIG: Dict[str, Any] = {
     "MONGO_ZLIB_COMPRESSION_LEVEL": _env_int("MONGO_ZLIB_LEVEL", 5, 1, 9),
 
     # ── Feature Flags ──
-    "ENABLE_AUTO_RECOVERY": _env_bool("ENABLE_AUTO_RECOVERY", True),
+    "ENABLE_AUTO_RECOVERY": _env_bool("ENABLE_AUTO_RECOVERY", False),
 
     # ── Auto-Recovery / Health Scan ──
     # Human-paced sweep of failed/muted accounts: initial delay before the first
