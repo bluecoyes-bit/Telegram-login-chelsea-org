@@ -1007,6 +1007,8 @@ async def api_console_contacts(
                     "last_name": user.last_name or "",
                     "phone": user.phone or "",
                     "username": user.username or "",
+                    "premium": bool(getattr(user, "premium", False)),
+                    "bot": bool(getattr(user, "bot", False)),
                     "mutual": getattr(user, 'mutual_contact', False)
                 })
             contacts_data.sort(key=lambda x: (x['first_name'] or x['username'] or '').lower())
@@ -1214,11 +1216,16 @@ def _dialog_row(chat, my_id: int) -> Optional[dict]:
         last_message_sender = ""
         if sender is not None:
             last_message_sender = str(getattr(sender, "first_name", "") or getattr(sender, "title", "") or "").strip()
+        try:
+            members = int(getattr(entity, "participants_count", 0) or getattr(chat, "participants_count", 0) or 0)
+        except Exception:
+            members = 0
         return {
             "id": str(chat.id),
             "title": title,
             "username": getattr(entity, "username", None) or "",
             "type": chat_type,
+            "members": members,
             "creator": bool(getattr(entity, "creator", False)),
             "admin": bool(getattr(entity, "admin_rights", None) or getattr(chat, "is_admin", False)),
             "last_message": last_msg[:80] + "..." if len(last_msg) > 80 else (last_msg or "No messages"),
@@ -2112,8 +2119,25 @@ async def api_console_button_click(req: ButtonClickRequest):
                 answer = str(getattr(result, "message", "") or "")[:400]
                 alert = bool(getattr(result, "alert", False))
                 url = str(getattr(result, "url", "") or "")[:500]
+
+            # Telegram patches the thread in place after a callback: the
+            # clicked message's text/buttons can change and the bot may
+            # answer with new messages. Return both rows so the dashboard
+            # updates instantly instead of doing a slow full history pull.
+            updated_rows = []
+            try:
+                fresh = await client.get_messages(resolved_peer, ids=req.message_id)
+                if isinstance(fresh, list):
+                    fresh = fresh[0] if fresh else None
+                if fresh is not None:
+                    updated_rows.append(serialize_message(fresh, clean_phone, str(chat_id)))
+                newer = await client.get_messages(resolved_peer, min_id=req.message_id, limit=8)
+                for item in reversed(list(newer or [])):
+                    updated_rows.append(serialize_message(item, clean_phone, str(chat_id)))
+            except Exception:
+                logger.debug("Post-click message refresh failed", exc_info=True)
             _audit_log("/api/console/button-click", operation_id, "button_click", clean_phone, "success", time.time() - start)
-            return {"status": "success", "answer": answer, "alert": alert, "url": url}
+            return {"status": "success", "answer": answer, "alert": alert, "url": url, "messages": updated_rows}
     except HTTPException:
         raise
     except PermissionError as e:
