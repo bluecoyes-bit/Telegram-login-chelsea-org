@@ -47,6 +47,10 @@ class ProxyBody(BaseModel):
     provider: str = "custom"
 
 
+class LoginProxyBody(BaseModel):
+    provider: str = "free"
+
+
 class CustomProxiesBody(BaseModel):
     text: str = ""
 
@@ -270,6 +274,7 @@ def register_suite_routes(router: APIRouter) -> None:
             "live_bar": _web_live.get("bar") or "",
             "proxy": {
                 "provider": provider,
+                "login_provider": str(getattr(mb.proxy_lease_manager, "login_provider", "free") or "free").lower(),
                 "healthy": mb.get_proxy_count(),
                 "progress": progress,
                 "routing": routing,
@@ -469,6 +474,30 @@ def register_suite_routes(router: APIRouter) -> None:
         except Exception:
             pass
         return _ok(f"Proxy provider set to {provider}", provider=provider)
+
+    @router.post("/api/console/login-proxy")
+    async def suite_login_proxy(body: LoginProxyBody):
+        """Route ONLY login through custom/free proxies, leaving the global
+        provider and every other module untouched."""
+        mb = _mb()
+        provider = str(body.provider or "").lower()
+        if provider not in {"free", "custom"}:
+            return _err("Use free or custom")
+        plm = mb.proxy_lease_manager
+        if provider not in (getattr(plm, "proxy_managers", {}) or {}):
+            return _err(f"{provider} proxy pool is not available")
+        plm.login_provider = provider
+        # The switch must be authoritative for login, so drop any stale
+        # per-module override that would shadow it.
+        overrides = getattr(plm, "module_overrides", None)
+        if isinstance(overrides, dict) and "login" in overrides:
+            overrides.pop("login", None)
+        try:
+            await mb.db.set_setting_async("proxy_login_provider", provider)
+            await plm._persist_module_overrides()
+        except Exception:
+            pass
+        return _ok(f"Login proxy set to {provider}", login_provider=provider)
 
     @router.post("/api/console/auditor")
     async def suite_auditor(body: AuditorBody):

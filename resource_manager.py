@@ -1477,7 +1477,9 @@ class ProxyLeaseManager:
         # single proxy manager. Points to the default provider or first manager.
         self.proxy_manager = self.proxy_managers.get(self.default_provider) or next(iter(self.proxy_managers.values()), None)
         self.free_modules: Set[str] = set(free_modules or {"login", "auditor", "adder", "dmsender"})
-        self.login_provider: str = str(CONFIG.get("LOGIN_PROXY_PROVIDER", "free")).lower()
+        self.login_provider: str = str(CONFIG.get("LOGIN_PROXY_PROVIDER", "free") or "free").lower()
+        if self.login_provider not in self.proxy_managers:
+            self.login_provider = "free"
         self.module_overrides: Dict[str, str] = {}
         self.db = db
 
@@ -1501,6 +1503,9 @@ class ProxyLeaseManager:
             if stored_default in self.proxy_managers:
                 self.default_provider = str(stored_default)
                 self.proxy_manager = self.proxy_managers[self.default_provider]
+            stored_login = str(self.db.get_setting("proxy_login_provider", None) or "").lower()
+            if stored_login in self.proxy_managers:
+                self.login_provider = stored_login
             raw = self.db.get_setting("proxy_module_overrides", {})
             if isinstance(raw, dict):
                 self.module_overrides = {str(k): str(v) for k, v in raw.items() if v in self.proxy_managers}
@@ -1557,6 +1562,7 @@ class ProxyLeaseManager:
     def get_routing_summary(self) -> Dict[str, Any]:
         return {
             "default_provider": self.default_provider,
+            "login_provider": self.login_provider,
             "free_modules": sorted(self.free_modules),
             "module_overrides": dict(self.module_overrides),
             "providers": sorted(self.proxy_managers.keys()),
