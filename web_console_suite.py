@@ -727,6 +727,12 @@ def register_suite_routes(router: APIRouter) -> None:
                 state_age = round(time.time() - state_path.stat().st_mtime, 1)
         except Exception:
             watchdog = None
+        if isinstance(watchdog, dict):
+            is_stale = state_age is not None and state_age > 35
+            watchdog["stale"] = bool(is_stale)
+            watchdog["running"] = bool(
+                not is_stale and str(watchdog.get("phase") or "") not in ("done", "stale")
+            )
 
         live = {
             "adder_running": bool(getattr(mb.adder_engine, "is_running", False)),
