@@ -2041,20 +2041,32 @@ class ProxyLeaseManager:
         # starves acquires.
         if usable_now >= target:
             return
-        kicker = getattr(provider, "ensure_min_working", None)
-        if callable(kicker):
+        # ensure_min_working() compares against total pool membership, which
+        # is the wrong signal here: much of the pool may be leased or in
+        # cooldown. Force a fresh bounded scrape/sample instead.
+        refresher = getattr(provider, "request_refresh", None)
+        kicked = False
+        if callable(refresher):
             try:
-                kicked = await asyncio.to_thread(kicker, target)
+                await asyncio.to_thread(refresher)
+                kicked = True
             except Exception:
                 kicked = False
-            if kicked:
-                logger.warning(
-                    "FREE_PROXY_POOL_TOPUP | usable_accounts=%s target=%s usable=%s total=%s",
-                    self._last_usable_accounts,
-                    target,
-                    usable_now,
-                    total_now,
-                )
+        if not kicked:
+            kicker = getattr(provider, "ensure_min_working", None)
+            if callable(kicker):
+                try:
+                    kicked = bool(await asyncio.to_thread(kicker, target))
+                except Exception:
+                    kicked = False
+        if kicked:
+            logger.warning(
+                "FREE_PROXY_POOL_TOPUP | usable_accounts=%s target=%s usable=%s total=%s",
+                self._last_usable_accounts,
+                target,
+                usable_now,
+                total_now,
+            )
 
     async def _pool_maintenance_loop(self) -> None:
         interval = max(
