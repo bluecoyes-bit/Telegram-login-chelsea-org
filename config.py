@@ -80,7 +80,7 @@ class PoolConfig:
     max_pool_absolute: int = field(default_factory=lambda: _env_int("MAX_POOL_ABSOLUTE", 200, 20, 1000))
     status_bar_cache_ttl: int = field(default_factory=lambda: _env_int("STATUS_BAR_CACHE_TTL", 30, 5, 300))
     pool_cleanup_max_idle: int = field(default_factory=lambda: _env_int("POOL_CLEANUP_MAX_IDLE", 3600, 300, 14400))
-    auth_state_ttl: int = field(default_factory=lambda: _env_int("AUTH_STATE_TTL", 300, 60, 900))
+    auth_state_ttl: int = field(default_factory=lambda: _env_int("AUTH_STATE_TTL", 600, 60, 1800))
     client_timeout: float = field(default_factory=lambda: _env_float("CLIENT_TIMEOUT", 10.0))
     connect_timeout: float = field(default_factory=lambda: _env_float("CONNECT_TIMEOUT", 15.0))
 
@@ -194,8 +194,22 @@ CONFIG: Dict[str, Any] = {
     "FREE_PROXY_REFRESH_HOURS": _env_int("FREE_PROXY_REFRESH_HOURS", 12, 1, 168),
     "FREE_PROXY_TIMEOUT_SECONDS": _env_int("FREE_PROXY_TIMEOUT_SECONDS", 8, 1, 30),
     "FREE_PROXY_TEST_TIMEOUT_SECONDS": _env_int("FREE_PROXY_TEST_TIMEOUT_SECONDS", 5, 1, 30),
-    "FREE_PROXY_TEST_WORKERS": _env_int("FREE_PROXY_TEST_WORKERS", 100, 10, 500),
-    "FREE_PROXY_FETCH_WORKERS": _env_int("FREE_PROXY_FETCH_WORKERS", 10, 1, 50),
+    "FREE_PROXY_TEST_WORKERS": _env_int("FREE_PROXY_TEST_WORKERS", 24, 4, 100),
+    "FREE_PROXY_FETCH_WORKERS": _env_int("FREE_PROXY_FETCH_WORKERS", 6, 1, 20),
+    # Bound background proxy validation. A full scrape can contain ~19k
+    # candidates, but the live pool only needs a small reserve; testing every
+    # candidate on every refresh wastes sockets, CPU and egress.
+    "FREE_PROXY_MAX_TEST_CANDIDATES": _env_int("FREE_PROXY_MAX_TEST_CANDIDATES", 600, 50, 5000),
+    "FREE_PROXY_TARGET_WORKING": _env_int("FREE_PROXY_TARGET_WORKING", 40, 5, 200),
+    # Pool sizing rule: keep usable free proxies at ~120% of usable accounts.
+    # The lease manager recomputes this from MongoDB periodically and tops
+    # up only when the pool is below target.
+    "FREE_PROXY_TARGET_RATIO": _env_float("FREE_PROXY_TARGET_RATIO", 1.20),
+    "FREE_PROXY_MIN_WORKING": _env_int("FREE_PROXY_MIN_WORKING", 10, 1, 200),
+    "FREE_PROXY_MAINTENANCE_INTERVAL_SECONDS": _env_int(
+        "FREE_PROXY_MAINTENANCE_INTERVAL_SECONDS", 60, 15, 3600
+    ),
+    "FREE_PROXY_CONFIRM_ROUNDS": _env_int("FREE_PROXY_CONFIRM_ROUNDS", 0, 0, 2),
     "FREE_PROXY_HOT_CACHE": _env_str("FREE_PROXY_HOT_CACHE", "hot_proxies.json"),
     "FREE_PROXY_SOURCES": _env_str(
         "FREE_PROXY_SOURCES",
@@ -223,7 +237,7 @@ CONFIG: Dict[str, Any] = {
     "MAX_POOL_ABSOLUTE": _env_int("MAX_POOL_ABSOLUTE", 200, 20, 1000),
     "STATUS_BAR_CACHE_TTL": _env_int("STATUS_BAR_CACHE_TTL", 30, 5, 300),
     "POOL_CLEANUP_MAX_IDLE": _env_int("POOL_CLEANUP_MAX_IDLE", 3600, 300, 14400),
-    "AUTH_STATE_TTL": _env_int("AUTH_STATE_TTL", 300, 60, 900),
+    "AUTH_STATE_TTL": _env_int("AUTH_STATE_TTL", 600, 60, 1800),
     "CLIENT_TIMEOUT": _env_float("CLIENT_TIMEOUT", 10.0),
     "SESSION_IDLE_TTL": _env_float("SESSION_IDLE_TTL", 600.0),
     "SESSION_CLEANUP_STARTUP_GRACE": _env_float("SESSION_CLEANUP_STARTUP_GRACE", 180.0),

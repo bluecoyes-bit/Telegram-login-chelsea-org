@@ -17,6 +17,7 @@ import enum
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import socket
@@ -105,7 +106,12 @@ TELEGRAM_DC_PROBE_TIMEOUT: float = 10.0
 # admitted after extra handshakes on fresh sockets: public proxies are
 # intermittent and a single pass is mostly luck.
 FREE_PROXY_PROBE_DC: Tuple[str, int] = ("91.108.56.199", 443)
-FREE_PROXY_CONFIRM_ROUNDS: int = 2
+# Configuration can reduce the default to zero confirmation rounds. The
+# former default forced three full MTProto handshakes for every candidate.
+FREE_PROXY_CONFIRM_ROUNDS: int = max(
+    0,
+    min(2, int(CONFIG.get("FREE_PROXY_CONFIRM_ROUNDS", 0) or 0)),
+)
 FREE_PROXY_CONFIRM_GAP: float = 3.0
 MAX_PROXY_FAILURES: int = 3
 PROXY_ROTATION_WINDOW: float = 5 * 60
@@ -434,8 +440,16 @@ class FreeProxyProvider(ProxyProvider):
         self.refresh_interval = max(300, CONFIG.get("FREE_PROXY_REFRESH_HOURS", 12) * 3600)
         self.fetch_timeout = max(1, CONFIG.get("FREE_PROXY_TIMEOUT_SECONDS", 8))
         self.test_timeout = max(1, CONFIG.get("FREE_PROXY_TEST_TIMEOUT_SECONDS", 5))
-        self.fetch_workers = max(1, CONFIG.get("FREE_PROXY_FETCH_WORKERS", 10))
-        self.test_workers = max(1, CONFIG.get("FREE_PROXY_TEST_WORKERS", 100))
+        self.fetch_workers = max(1, int(CONFIG.get("FREE_PROXY_FETCH_WORKERS", 6) or 6))
+        self.test_workers = max(4, min(100, int(CONFIG.get("FREE_PROXY_TEST_WORKERS", 24) or 24)))
+        self.max_test_candidates = max(
+            50,
+            min(5000, int(CONFIG.get("FREE_PROXY_MAX_TEST_CANDIDATES", 600) or 600)),
+        )
+        self.target_working = max(
+            5,
+            min(200, int(CONFIG.get("FREE_PROXY_TARGET_WORKING", 40) or 40)),
+        )
         self.hot_cache_path = str(CONFIG.get("FREE_PROXY_HOT_CACHE", "hot_proxies.json")).strip()
 
         self._lock = threading.Lock()
@@ -930,15 +944,30 @@ class FreeProxyProvider(ProxyProvider):
             provider=self.name,
         )
 
-    def _test_proxies(self, candidates: List[str]) -> List[ProxyNode]:
+    def _test_proxies(
+        self,
+        candidates: List[str],
+        *,
+        stop_after: Optional[int] = None,
+        preserve_existing: bool = False,
+    ) -> List[ProxyNode]:
+        """Test a bounded candidate list and stop once enough proxies pass.
+
+        ``candidates`` is deliberately expected to already be bounded by the
+        caller. Existing working proxies are retained when ``preserve_existing``
+        is set so a failed/short refresh cannot shrink a healthy pool.
+        """
+        candidates = list(dict.fromkeys(candidates))[: self.max_test_candidates]
         total = len(candidates)
+        target_count = max(1, int(stop_after or self.target_working))
         batch_size = max(1, self.test_workers)
         tested = 0
         found: List[ProxyNode] = []
         found_ids: Set[str] = set()
         unsaved = 0
         with self._lock:
-            live_ids = {p.proxy_id for p in self.working_proxies}
+            previous = list(self.working_proxies)
+            live_ids = {p.proxy_id for p in previous}
             # Keep the current pool usable while new finds are appended as they pass.
             self._testing_progress.update({
                 "tested": 0,
@@ -948,62 +977,111 @@ class FreeProxyProvider(ProxyProvider):
                 "failed": 0,
                 "percent": 0.0,
                 "batch": 0,
-                "batches": (total + batch_size - 1) // batch_size,
+                "batches": (total + batch_size - 1) // batch_size if total else 0,
                 "status": "testing",
                 "error": None,
-                "phase": f"Testing {total} proxies against Telegram",
+                "phase": f"Testing up to {total} proxies against Telegram (target {target_count})",
+                "target_working": target_count,
+                "max_test_candidates": self.max_test_candidates,
             })
+        if not candidates:
+            return list(previous) if preserve_existing else []
+
+        def _evaluate(proxy_str: str) -> Optional[ProxyNode]:
+            return self._test_node_socket(proxy_str)
+
         with ThreadPoolExecutor(max_workers=self.test_workers) as executor:
-            futures = {executor.submit(self._test_node_socket, p): p for p in candidates}
-            for future in as_completed(futures):
-                fresh_note = ""
-                try:
-                    node = future.result(timeout=self.test_timeout + 5.0)
-                    if node and node.proxy_id not in found_ids:
-                        found_ids.add(node.proxy_id)
-                        found.append(node)
-                        if node.proxy_id not in live_ids:
-                            live_ids.add(node.proxy_id)
-                            with self._lock:
-                                self.working_proxies.append(node)
-                            unsaved += 1
-                        fresh_note = f"Working {node.protocol}://{node.host}:{node.port} · {node.latency}ms"
-                except Exception:
-                    pass
-                tested += 1
-                with self._lock:
-                    pool_now = len(self.working_proxies)
-                    self._testing_progress.update({
-                        "tested": tested,
-                        "working": pool_now,
-                        "pool": pool_now,
-                        "failed": max(0, tested - len(found)),
-                        "percent": (tested / total * 100.0) if total else 100.0,
-                        "batch": (tested + batch_size - 1) // batch_size if tested else 0,
-                        "phase": f"Testing {tested}/{total} · {pool_now} in pool",
-                    })
-                if fresh_note:
-                    self._note(fresh_note, quiet=True)
-                elif tested % 100 == 0:
-                    self._note(f"Testing {tested}/{total} · {len(self.working_proxies)} in pool")
-                if unsaved >= 10:
-                    self._save_hot_cache()
-                    unsaved = 0
+            futures = {}
+            next_index = 0
+
+            def _submit_next() -> bool:
+                nonlocal next_index
+                if next_index >= len(candidates):
+                    return False
+                future = executor.submit(_evaluate, candidates[next_index])
+                futures[future] = candidates[next_index]
+                next_index += 1
+                return True
+
+            # Keep roughly one worker-window in flight instead of submitting
+            # ~19k sockets up front. This bounds threads, file descriptors and
+            # simultaneous outbound connection attempts.
+            for _ in range(self.test_workers):
+                _submit_next()
+
+            while futures:
+                # ``as_completed`` over a dynamically replenished set cannot
+                # be used directly, so consume the current window and refill.
+                window = list(futures)
+                for future in as_completed(window):
+                    fresh_note = ""
+                    try:
+                        node = future.result(timeout=self.test_timeout + 5.0)
+                        if node and node.proxy_id not in found_ids:
+                            found_ids.add(node.proxy_id)
+                            found.append(node)
+                            if node.proxy_id not in live_ids:
+                                live_ids.add(node.proxy_id)
+                                with self._lock:
+                                    self.working_proxies.append(node)
+                                unsaved += 1
+                            fresh_note = f"Working {node.protocol}://{node.host}:{node.port} · {node.latency}ms"
+                    except Exception:
+                        pass
+                    futures.pop(future, None)
+                    tested += 1
+                    with self._lock:
+                        pool_now = len(self.working_proxies)
+                        self._testing_progress.update({
+                            "tested": tested,
+                            "working": pool_now,
+                            "pool": pool_now,
+                            "failed": max(0, tested - len(found)),
+                            "percent": (tested / total * 100.0) if total else 100.0,
+                            "batch": (tested + batch_size - 1) // batch_size if tested else 0,
+                            "phase": f"Testing {tested}/{total} · {pool_now} in pool",
+                        })
+                    if fresh_note:
+                        self._note(fresh_note, quiet=True)
+                    elif tested % 500 == 0:
+                        self._note(f"Testing {tested}/{total} · {len(self.working_proxies)} in pool")
+                    if unsaved >= 25:
+                        self._save_hot_cache()
+                        unsaved = 0
+                    # Keep the in-flight window bounded.
+                    _submit_next()
+                    if len(found) >= target_count:
+                        break
+                if len(found) >= target_count:
+                    for pending_future in list(futures):
+                        pending_future.cancel()
+                    break
+
         found.sort(key=lambda n: n.latency)
+        kept = list(found[:target_count]) if target_count else list(found)
+        if preserve_existing and previous:
+            by_id = {p.proxy_id: p for p in previous}
+            present = {p.proxy_id for p in kept}
+            extras = [p for p in previous if p.proxy_id not in present]
+            # Cached/previously-working nodes remain available if the new
+            # bounded sample is short; the final list is latency-sorted.
+            kept = sorted(list(kept) + extras, key=lambda n: n.latency)
         with self._lock:
-            self.working_proxies[:] = found
+            self.working_proxies[:] = kept
             working_total = len(self.working_proxies)
             self._testing_progress.update({
-                "tested": total,
+                "tested": tested,
                 "total": total,
                 "working": working_total,
                 "pool": working_total,
-                "failed": max(0, total - working_total),
-                "percent": 100.0 if total else 0.0,
-                "batch": (total + batch_size - 1) // batch_size if total else 0,
+                "failed": max(0, tested - len(found)),
+                "percent": (tested / total * 100.0) if total else 100.0,
+                "batch": (tested + batch_size - 1) // batch_size if tested else 0,
+                "target_working": target_count,
+                "stopped_early": len(found) >= target_count,
             })
         self._save_hot_cache()
-        return list(found)
+        return list(kept)
 
     def get_testing_progress(self) -> Dict[str, Any]:
         with self._lock:
@@ -1031,12 +1109,27 @@ class FreeProxyProvider(ProxyProvider):
                 low = len(self.working_proxies)
             if force_fetch:
                 fresh = self._fetch_fresh_proxies()
-                candidates = list(dict.fromkeys(fresh))
+                # Keep the healthy pool live; sample only new candidates.
+                fresh_new = [
+                    item for item in dict.fromkeys(fresh)
+                    if item not in existing
+                ]
+                candidates = fresh_new
             elif low < 20:
                 fresh = self._fetch_fresh_proxies()
-                candidates = list(dict.fromkeys(existing + fresh))
+                candidates = list(dict.fromkeys(fresh))
             else:
-                candidates = list(existing)
+                # Healthy pool: do not retest every known-good proxy on the
+                # periodic path. Lease failures still quarantine individual
+                # nodes, and ensure_min_working() triggers a fresh sample
+                # only when the usable pool becomes scarce.
+                self._note(
+                    f"Pool healthy ({low} proxies) · skipping redundant full retest",
+                    status="complete",
+                    pool=low,
+                    working=low,
+                )
+                return
             if not candidates:
                 self._note("Scrape returned no proxies", status="error", error="No proxies scraped")
                 return
@@ -1045,7 +1138,11 @@ class FreeProxyProvider(ProxyProvider):
             self._note(f"Testing {len(candidates)} proxies against Telegram", status="testing", total=len(candidates))
             with self._lock:
                 previous = list(self.working_proxies)
-            working = self._test_proxies(candidates)
+            working = self._test_proxies(
+                candidates,
+                stop_after=self.target_working,
+                preserve_existing=True,
+            )
             if not working and previous:
                 with self._lock:
                     self.working_proxies[:] = previous
@@ -1489,6 +1586,10 @@ class ProxyLeaseManager:
         self.proxy_cooldown: Set[str] = set()
         self.account_cooldown: Dict[str, float] = {}
         self._reaper_task: Optional[asyncio.Task] = None
+        self._pool_maintenance_task: Optional[asyncio.Task] = None
+        self._pool_target: int = int(CONFIG.get("FREE_PROXY_TARGET_WORKING", 40) or 40)
+        self._last_pool_target: int = self._pool_target
+        self._last_usable_accounts: int = 0
         self._is_running = False
         self._liveness_check: Optional[Callable[[str, Optional[str], Optional[str]], Any]] = None
         self.stats: Dict[str, int] = {"total_acquires": 0, "total_releases": 0, "cooldown_activations": 0, "current_active_leases": 0, "stale_leases_reaped": 0}
@@ -1587,10 +1688,16 @@ class ProxyLeaseManager:
         self._is_running = True
         await self._sync_proxies()
         self._reaper_task = asyncio.create_task(self._auto_reaper_loop())
+        self._pool_maintenance_task = asyncio.create_task(self._pool_maintenance_loop())
         logger.info("ProxyLeaseManager started with auto-reaper")
 
     async def stop(self) -> None:
         self._is_running = False
+        if self._pool_maintenance_task:
+            self._pool_maintenance_task.cancel()
+            try: await self._pool_maintenance_task
+            except asyncio.CancelledError: pass
+        self._pool_maintenance_task = None
         if self._reaper_task:
             self._reaper_task.cancel()
             try: await self._reaper_task
@@ -1892,8 +1999,80 @@ class ProxyLeaseManager:
                 best, best_n = name, n
         return best
 
+    def _free_pool_target(self, usable_accounts: int) -> int:
+        ratio = float(CONFIG.get("FREE_PROXY_TARGET_RATIO", 1.20) or 1.20)
+        minimum = int(CONFIG.get("FREE_PROXY_MIN_WORKING", 10) or 10)
+        fallback = int(CONFIG.get("FREE_PROXY_TARGET_WORKING", 40) or 40)
+        if usable_accounts <= 0:
+            return max(minimum, fallback)
+        return max(minimum, int(math.ceil(usable_accounts * max(1.0, ratio))))
+
+    async def _refresh_free_pool_target(self) -> int:
+        counter = getattr(self.db, "count_usable_accounts", None) if self.db else None
+        if not callable(counter):
+            return self._pool_target
+        try:
+            usable = int(await counter() or 0)
+        except Exception:
+            return self._pool_target
+        self._last_usable_accounts = usable
+        self._last_pool_target = self._free_pool_target(usable)
+        self._pool_target = self._last_pool_target
+        manager = self.proxy_managers.get("free")
+        provider = getattr(manager, "provider", None) if manager else None
+        if provider is not None:
+            try:
+                provider.target_working = self._pool_target
+            except Exception:
+                pass
+        return self._pool_target
+
+    async def _maintain_free_pool_once(self) -> None:
+        manager = self.proxy_managers.get("free")
+        provider = getattr(manager, "provider", None) if manager else None
+        if provider is None:
+            return
+        target = await self._refresh_free_pool_target()
+        await self._sync_proxies()
+        usable_now = self.usable_available_count("free")
+        total_now = sum(1 for n in self.proxy_nodes.values() if n.provider == "free")
+        # Top up based on *usable* (unleased, not cooling) proxies. Total
+        # pool membership is not enough: a pool full of resting nodes still
+        # starves acquires.
+        if usable_now >= target:
+            return
+        kicker = getattr(provider, "ensure_min_working", None)
+        if callable(kicker):
+            try:
+                kicked = await asyncio.to_thread(kicker, target)
+            except Exception:
+                kicked = False
+            if kicked:
+                logger.warning(
+                    "FREE_PROXY_POOL_TOPUP | usable_accounts=%s target=%s usable=%s total=%s",
+                    self._last_usable_accounts,
+                    target,
+                    usable_now,
+                    total_now,
+                )
+
+    async def _pool_maintenance_loop(self) -> None:
+        interval = max(
+            15,
+            int(CONFIG.get("FREE_PROXY_MAINTENANCE_INTERVAL_SECONDS", 60) or 60),
+        )
+        while self._is_running:
+            try:
+                await self._maintain_free_pool_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error(f"Proxy pool maintenance error: {exc}")
+            await asyncio.sleep(interval)
+
     async def ensure_login_reserve(self) -> int:
         """Top the login reserve up before a login starts."""
+        await self._maintain_free_pool_once()
         provider = self.get_module_provider("login")
         manager = self.proxy_managers.get(provider)
         if manager is None:
@@ -1925,6 +2104,10 @@ class ProxyLeaseManager:
             return {
                 **self.stats,
                 "available_proxies": self.get_available_count(),
+                "usable_proxies": self.usable_available_count(),
+                "free_target": self._last_pool_target,
+                "free_target_ratio": float(CONFIG.get("FREE_PROXY_TARGET_RATIO", 1.20) or 1.20),
+                "usable_accounts": self._last_usable_accounts,
                 "total_proxy_nodes": len(self.proxy_nodes),
                 "proxies_in_cooldown": len(self.proxy_cooldown),
                 "accounts_in_cooldown": len(self.account_cooldown),

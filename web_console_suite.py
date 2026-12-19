@@ -367,16 +367,19 @@ def register_suite_routes(router: APIRouter) -> None:
         try:
             await client.sign_in(phone=mb.clean_phone_input(body.phone), code=code, phone_code_hash=code_hash)
             session_str = client.session.save()
-            mb.db.update_session_status(db_phone, mb.AccountStatus.ACTIVE.value, session_str=session_str)
-            if hasattr(mb.db, "save_authorized_session"):
-                mb.db.save_authorized_session(db_phone, session_str, mb.AccountStatus.ACTIVE, device, two_fa_password=None)
+            # Single authoritative Mongo write; previously this endpoint
+            # performed two equivalent writes for every successful login.
+            mb.db.save_authorized_session(db_phone, session_str, mb.AccountStatus.ACTIVE, device, two_fa_password=None)
             mb.ensure_otp_listener(client, db_phone)
-            await mb.fetch_past_otps(client, db_phone)
             await mb.GLOBAL.pop_auth_state(db_phone)
             await mb.session_manager.release_login(db_phone, owner)
             return _ok("Login complete", phone=db_phone, stage="active")
         except SessionPasswordNeededError:
             await mb.session_manager.set_login_stage(db_phone, owner, mb.SessionLifecycleState.TWOFA_WAITING)
+            # Persist the real intermediate status. Saving ACTIVE here made
+            # OTP-verified but password-pending logins appear complete.
+            session_str = client.session.save()
+            mb.db.save_authorized_session(db_phone, session_str, mb.AccountStatus.TWOFA_REQUIRED, device, two_fa_password=None)
             await mb.GLOBAL.set_auth_state(db_phone, mb.AuthState(client=client, phone_code_hash=code_hash, device=device))
             return _ok("Two-factor password required", phone=db_phone, stage="2fa")
         except PhoneCodeInvalidError:
@@ -407,11 +410,8 @@ def register_suite_routes(router: APIRouter) -> None:
         try:
             await client.sign_in(password=password)
             session_str = client.session.save()
-            mb.db.update_session_status(db_phone, mb.AccountStatus.ACTIVE.value, session_str=session_str)
-            if hasattr(mb.db, "save_authorized_session"):
-                mb.db.save_authorized_session(db_phone, session_str, mb.AccountStatus.ACTIVE, device, two_fa_password=None)
+            mb.db.save_authorized_session(db_phone, session_str, mb.AccountStatus.ACTIVE, device, two_fa_password=None)
             mb.ensure_otp_listener(client, db_phone)
-            await mb.fetch_past_otps(client, db_phone)
             await mb.GLOBAL.pop_auth_state(db_phone)
             await mb.session_manager.release_login(db_phone, owner)
             return _ok("Login complete", phone=db_phone, stage="active")

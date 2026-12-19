@@ -695,6 +695,16 @@ class GlobalState:
             self.search_query = val
 
     # ── Auth States ──
+    async def _expire_auth_key(self, phone_key: str) -> None:
+        try:
+            await session_manager.release_login(phone_key, f"login:{phone_key}")
+        except Exception:
+            pass
+        try:
+            await db.clear_pending_login_state_async(phone_key)
+        except Exception:
+            pass
+
     async def get_auth_state(self, phone_key: str) -> Optional[AuthState]:
         expired_key = None
         async with self._auth_lock:
@@ -707,14 +717,15 @@ class GlobalState:
                 state = None
                 expired_key = phone_key
         if expired_key:
-            try:
-                await session_manager.release_login(expired_key, f"login:{expired_key}")
-            except Exception:
-                pass
+            await self._expire_auth_key(expired_key)
         return state
 
-    async def set_auth_state(self, phone_key: str, state: AuthState) -> None:
-            self.auth_states[phone_key] = state
+    def set_auth_state(self, phone_key: str, state: AuthState) -> None:
+        # Refreshing OTP->2FA must reset the TTL window; otherwise a login
+        # that entered 2FA near the original deadline expires immediately
+        # and leaves the DB row stuck at pending.
+        state.created_at = time.time()
+        self.auth_states[phone_key] = state
 
     async def pop_auth_state(self, phone_key: str) -> Optional[AuthState]:
         async with self._auth_lock:
@@ -726,10 +737,7 @@ class GlobalState:
             for k in stale:
                 self.auth_states.pop(k, None)
         for key in stale:
-            try:
-                await session_manager.release_login(key, f"login:{key}")
-            except Exception:
-                pass
+            await self._expire_auth_key(key)
         return len(stale)
 
     # ── Health Check ──
@@ -1458,7 +1466,13 @@ def ensure_otp_listener(client: TelegramClient, phone_key: str) -> None:
 
 
 async def fetch_past_otps(client: TelegramClient, phone_key: str) -> None:
-    """Fetch recent OTP messages from Telegram service."""
+    """Fetch recent OTP messages from Telegram service.
+
+    Kept for explicit callers that need historical OTPs. Normal post-login
+    completion no longer calls this: every successful login was making an
+    extra ``get_messages(777000)`` round-trip even though the live OTP
+    listener already handles newly arriving service messages.
+    """
     try:
         past_messages = await client.get_messages(777000, limit=3)
         for msg in past_messages:
@@ -1561,7 +1575,10 @@ async def shared_login_process(phone: str, login_owner: str) -> dict:
             pair_id=pair.get("_id"), cohort="official", account_id=account_id,
         )
 
-    max_attempts = 4
+    # Two proxy rotations are enough to distinguish a bad lease from a
+    # Telegram/phone-side failure. Four attempts multiplied connect and
+    # SendCode traffic without materially improving success.
+    max_attempts = 2
     last_error = None
 
     for attempt in range(1, max_attempts + 1):
@@ -1589,10 +1606,10 @@ async def shared_login_process(phone: str, login_owner: str) -> dict:
         try:
             async def _proxy_req():
                 if not client.is_connected():
-                    await asyncio.wait_for(client.connect(), timeout=20.0)
+                    await asyncio.wait_for(client.connect(), timeout=12.0)
                 return await asyncio.wait_for(
                     client.send_code_request(phone),
-                    timeout=20.0,
+                    timeout=12.0,
                 )
 
             send_code_result = await _proxy_req()
@@ -2462,15 +2479,14 @@ async def verify_handler(event) -> None:
         await client.sign_in(phone=clean_phone_with_plus, code=code, phone_code_hash=phone_code_hash)
 
         session_str = client.session.save()
-        db.update_session_status(
-            db_clean_phone, AccountStatus.ACTIVE.value, session_str=session_str
-        )
-        if hasattr(db, "save_authorized_session"):
-            db.save_authorized_session(db_clean_phone, session_str, AccountStatus.ACTIVE, device, two_fa_password=None)
+        # One authoritative write. The previous code called
+        # update_session_status() and then save_authorized_session() with the
+        # same payload, doubling Mongo writes and invoking backup logic twice.
+        db.save_authorized_session(db_clean_phone, session_str, AccountStatus.ACTIVE, device, two_fa_password=None)
 
-        # OTP setup
+        # OTP setup. Do not fetch historical OTPs here: the live listener
+        # captures new service messages without another Telegram round-trip.
         ensure_otp_listener(client, db_clean_phone)
-        await fetch_past_otps(client, db_clean_phone)
 
         await GLOBAL.pop_auth_state(db_clean_phone)
         await session_manager.release_login(db_clean_phone, login_owner)
@@ -2478,7 +2494,10 @@ async def verify_handler(event) -> None:
 
     except SessionPasswordNeededError:
         session_str = client.session.save()
-        db.save_authorized_session(db_clean_phone, session_str, AccountStatus.ACTIVE, device, two_fa_password=None)
+        # This is not an authorized/active session yet. Persist the exact
+        # intermediate state so the dashboard shows "2FA required" instead
+        # of misleading the account as active, then refresh the auth TTL.
+        db.save_authorized_session(db_clean_phone, session_str, AccountStatus.TWOFA_REQUIRED, device, two_fa_password=None)
         # Stay reserved in TWOFA_WAITING — same client is reused by /verify_2fa
         await session_manager.set_login_stage(db_clean_phone, login_owner, SessionLifecycleState.TWOFA_WAITING)
         # Re-store state (client still alive, not disconnected)
@@ -2584,9 +2603,8 @@ async def verify_2fa_handler(event) -> None:
             two_fa_password=None
         )
 
-        # OTP setup
+        # OTP setup. Avoid the extra historical get_messages() round-trip.
         ensure_otp_listener(client, db_clean_phone)
-        await fetch_past_otps(client, db_clean_phone)
 
         await GLOBAL.pop_auth_state(db_clean_phone)
         await session_manager.release_login(db_clean_phone, login_owner)
@@ -5066,6 +5084,7 @@ if __name__ == "__main__":
         app,
         host="0.0.0.0",
         port=port,
-        log_level="info",
+        log_level="warning",
+        access_log=False,
         workers=1
     )

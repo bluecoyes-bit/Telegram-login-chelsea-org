@@ -42,6 +42,7 @@ BULK_BATCH_SIZE = 500          # Documents per bulk_write
 CURSOR_BATCH_SIZE = 200        # Documents fetched per cursor batch
 LOCK_TTL_SECONDS = 7200         # Auto-expire locks after 5 min
 CACHE_TTL_SECONDS = 30         # Status bar / stats cache
+SUITE_SNAPSHOT_TTL_SECONDS = 15
 MAX_PROJECTION_FIELDS = {      # Always fetch only what's needed
     "phone": 1, "status": 1, "session": 1, "session_string": 1,
     "device_model": 1, "system_version": 1, "app_version": 1,
@@ -60,6 +61,13 @@ MAX_PROJECTION_FIELDS = {      # Always fetch only what's needed
     "dmsender_rest_note": 1,
     "job_lock": 1, "ops": 1,
     "cohort": 1, "api_pair_id": 1, "platform": 1, "lang_pack": 1,
+}
+# Dashboard counts/list views do not need the (large) session strings.
+# Fetching them on every poll multiplied Mongo/network traffic by the
+# number of accounts even though the UI only displays a truncated preview.
+SUITE_SNAPSHOT_PROJECTION_FIELDS = {
+    k: v for k, v in MAX_PROJECTION_FIELDS.items()
+    if k not in {"session", "session_string", "2fa_password"}
 }
 
 MODULE_REST_FIELDS = {
@@ -323,6 +331,7 @@ class SuiteDatabase:
         # ── In-memory caches (bounded, TTL) ──
         self._stats_cache = TTLCache(maxsize=32, ttl=CONFIG.get("STATUS_BAR_CACHE_TTL", 30))
         self._session_cache = TTLCache(maxsize=512, ttl=60)  # Active sessions cache
+        self._suite_snapshot_cache = TTLCache(maxsize=4, ttl=SUITE_SNAPSHOT_TTL_SECONDS)
 
         # ── Connection failure backoff ──
         self._connection_retry_count: int = 0
@@ -977,17 +986,34 @@ class SuiteDatabase:
     
     
     async def get_all_suite_sessions(self) -> List[Dict[str, Any]]:
-        """Return ALL documents from source_accounts (async thread-safe)."""
+        """Return ALL documents from source_accounts (async thread-safe).
+
+        Dashboard routes poll this frequently. A 15-second in-process TTL
+        snapshot avoids a full collection scan (including session strings)
+        for every poll while keeping status changes visible promptly.
+        """
+        cached = self._suite_snapshot_cache.get("all_suite_sessions")
+        if cached is not None:
+            return cached
         await self.ensure_connection_async()
 
         def fetch():
-            return list(self.src_accounts.find({}, {k: 1 for k in MAX_PROJECTION_FIELDS}))
+            return list(self.src_accounts.find({}, SUITE_SNAPSHOT_PROJECTION_FIELDS))
 
         try:
-            return await self._run_sync(fetch)
+            rows = await self._run_sync(fetch)
+            self._suite_snapshot_cache.set("all_suite_sessions", rows)
+            return rows
         except Exception:
             logger.exception("get_all_suite_sessions failed")
             raise
+
+    def invalidate_suite_snapshot(self) -> None:
+        """Drop the short-lived dashboard snapshot after a known write."""
+        try:
+            self._suite_snapshot_cache.invalidate("all_suite_sessions")
+        except Exception:
+            pass
     
     async def get_all_accounts_raw(self) -> list:
         """Alias for fetch_source_accounts. Returns all raw docs."""
@@ -1002,6 +1028,38 @@ class SuiteDatabase:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, partial(func, *args, **kwargs))
     
+    async def count_usable_accounts(self) -> int:
+        """Count accounts that can actually consume a proxy lease.
+
+        This intentionally mirrors ``get_active_target_sessions`` eligibility
+        (active + not spam-parked + usable session) without transferring
+        session strings. The proxy pool target is derived from this count.
+        """
+        await self.ensure_connection_async()
+
+        def fetch_count() -> int:
+            self._ensure_connection()
+            total = 0
+            cursor = self.src_accounts.find(
+                {"status": "active"},
+                {"phone": 1, "session": 1, "session_string": 1, "spam_until": 1},
+            ).batch_size(CURSOR_BATCH_SIZE)
+            for doc in cursor:
+                if not doc.get("phone"):
+                    continue
+                if is_spam_park_active(doc):
+                    continue
+                token = str(doc.get("session_string") or doc.get("session") or "").strip()
+                if is_usable_session_key(token):
+                    total += 1
+            return total
+
+        try:
+            return int(await self._run_sync(fetch_count) or 0)
+        except Exception:
+            logger.exception("count_usable_accounts failed")
+            return 0
+
     async def get_active_target_sessions(self) -> list:
         """
         FAST PATH: Uses run_in_executor to prevent blocking the async loop.
@@ -1196,6 +1254,7 @@ class SuiteDatabase:
             )
             self._session_cache.invalidate(f"session:{clean_phone}")
             self._stats_cache.invalidate("status_bar")
+            self.invalidate_suite_snapshot()
         except Exception as e:
             logger.error(
                 f"save_pending_session failed for {clean_phone} "
@@ -1269,6 +1328,7 @@ class SuiteDatabase:
             )
             self._session_cache.invalidate(f"session:{clean_phone}")
             self._stats_cache.invalidate("status_bar")
+            self.invalidate_suite_snapshot()
             logger.debug(f"Session saved: +{clean_phone}")
         except Exception as e:
             logger.error(
@@ -1336,6 +1396,7 @@ class SuiteDatabase:
                 )
             self._session_cache.invalidate(f"session:{clean_phone}")
             self._stats_cache.invalidate("status_bar")
+            self.invalidate_suite_snapshot()
         except Exception as e:
             logger.error(
                 f"update_session_status failed for {clean_phone} "
@@ -1349,6 +1410,57 @@ class SuiteDatabase:
         """Async-safe status refresh."""
         return await self._run_sync(
             self.update_session_status, phone, status, session_str, reason=reason,
+        )
+
+    def clear_pending_login_state(self, phone: str, *, reason: str = "pending login expired") -> bool:
+        """Clear stale OTP/2FA login credentials without deleting the account.
+
+        A code request persists an unauthenticated session plus its
+        ``phone_code_hash`` and marks the row pending. When the in-memory
+        auth state expires, those fields must be cleared; otherwise every
+        abandoned attempt remains forever in the dashboard pending bucket.
+        Only pending/2FA rows are touched.
+        """
+        clean_phone = self._normalize(phone)
+        if not clean_phone:
+            return False
+        self._check_open()
+        try:
+            result = self.src_accounts.update_one(
+                {
+                    "phone": clean_phone,
+                    "status": {"$in": ["pending", "2fa_required"]},
+                },
+                {
+                    "$set": {
+                        "status": "failed",
+                        "phone_code_hash": None,
+                        "session": None,
+                        "session_string": None,
+                        "last_updated": datetime.now(timezone.utc),
+                        "last_error": str(reason)[:500],
+                    }
+                },
+            )
+            if result.matched_count:
+                self._session_cache.invalidate(f"session:{clean_phone}")
+                self._stats_cache.invalidate("status_bar")
+                self.invalidate_suite_snapshot()
+                return True
+        except Exception as exc:
+            logger.warning(
+                "CLEAR_PENDING_LOGIN_FAILED | phone=%s | error=%s",
+                clean_phone,
+                exc,
+            )
+        return False
+
+    async def clear_pending_login_state_async(
+        self, phone: str, *, reason: str = "pending login expired"
+    ) -> bool:
+        """Async-safe wrapper for stale pending-login cleanup."""
+        return await self._run_sync(
+            self.clear_pending_login_state, phone, reason=reason
         )
 
     def restore_session_from_backup(
