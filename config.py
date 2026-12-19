@@ -92,7 +92,7 @@ class AuditorConfig:
     cooldown_min: int = field(default_factory=lambda: _env_int("AUDITOR_COOLDOWN_MIN", 300, 60, 3600))
     cooldown_max: int = field(default_factory=lambda: _env_int("AUDITOR_COOLDOWN_MAX", 600, 120, 7200))
     recheck_minutes: int = field(default_factory=lambda: _env_int("AUDITOR_RECHECK_MINUTES", 720, 30, 2880))
-    concurrency: int = field(default_factory=lambda: _env_int("AUDITOR_CONCURRENCY", 1, 1, 10))
+    concurrency: int = field(default_factory=lambda: _env_int("AUDITOR_CONCURRENCY", 5, 1, 10))
     enabled: bool = field(default_factory=lambda: _env_bool("AUDITOR_ENABLED", False))
 
 @dataclass
@@ -253,7 +253,7 @@ CONFIG: Dict[str, Any] = {
     "AUDITOR_COOLDOWN_MIN": _env_int("AUDITOR_COOLDOWN_MIN", 300, 60, 3600),
     "AUDITOR_COOLDOWN_MAX": _env_int("AUDITOR_COOLDOWN_MAX", 600, 120, 7200),
     "AUDITOR_RECHECK_MINUTES": _env_int("AUDITOR_RECHECK_MINUTES", 720, 30, 2880),
-    "AUDITOR_CONCURRENCY": _env_int("AUDITOR_CONCURRENCY", 1, 1, 10),
+    "AUDITOR_CONCURRENCY": _env_int("AUDITOR_CONCURRENCY", 5, 1, 10),
     "AUDITOR_ENABLED": _env_bool("AUDITOR_ENABLED", False),
     "AUDITOR_JIT_ACCOUNT_DELAY": (20, 55),
     "AUDITOR_JIT_SETTLE": (2, 8),
