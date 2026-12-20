@@ -3788,7 +3788,10 @@ async def _auditor_run_pass(accounts: list, capacity: int) -> dict:
                     elif ok is False:
                         line = f"🪦 +{phone} DEAD • {dur:.1f}s"
                     else:
-                        line = f"⏭ +{phone} skipped (busy/owned) • {dur:.1f}s"
+                        line = f"⏭ +{phone} skipped • {dur:.1f}s"
+                except _AuditSkip as e:
+                    ok = None
+                    line = f"⏭ +{phone} skipped ({str(e)[:80]}) • {time.monotonic() - started:.1f}s"
                 except _AuditNoProxy as e:
                     ok = "skip"
                     line = f"⏭ +{phone} skipped (proxy: {str(e)[:80]}) • {time.monotonic() - started:.1f}s"
@@ -4016,6 +4019,15 @@ class _AuditNoProxy(Exception):
     pass
 
 
+# Raised when an audit attempt is skipped for a known reason (busy/owned,
+# get_me empty/failed, floodwait, invalid session, transient network, ...).
+# The message is the human-readable reason shown in the live feed, so a skip
+# is never mislabelled as "busy/owned". Like _AuditNoProxy it is never an
+# account failure.
+class _AuditSkip(Exception):
+    pass
+
+
 async def _promote_authorized_failed(account_doc: dict, client, clean_phone: str) -> None:
     """Authorized session → ACTIVE, including failed/banned/revoked misclassifications.
 
@@ -4044,19 +4056,19 @@ async def _audit_single_account(account_doc: dict) -> Optional[bool]:
     clean_phone = normalize_phone(str(phone)) if phone else ""
 
     if not clean_phone or not safe_session_str(account_doc):
-        return None
+        raise _AuditSkip("no session string")
 
     # Skip accounts that are currently leased/busy (voice/adder/dm).
     # Ownership is tracked by AccountLeaseManager/SessionManager, not DB locks.
     if await account_lease_manager.is_busy(clean_phone):
         audit_logger.debug(f"🔒 Account +{clean_phone} busy (leased). Skipping audit.")
-        return None
+        raise _AuditSkip("busy (leased)")
 
     # Skip accounts in a login/OTP/2FA reservation or actively leased via
     # SessionManager — the auditor must never overlap an owned session.
     if await session_manager.is_owned(clean_phone):
         audit_logger.debug(f"🔒 Account +{clean_phone} owned (SessionManager). Skipping audit.")
-        return None
+        raise _AuditSkip("owned (SessionManager)")
 
     # ── 🔥 LIGHT CACHING: Skip if recently checked successfully ──
     now = time.time()
@@ -4085,7 +4097,7 @@ async def _audit_single_account(account_doc: dict) -> Optional[bool]:
                         audit_logger.info(
                             f"[SessionCheck] +{clean_phone} invalid session string — skip"
                         )
-                        return None
+                        raise _AuditSkip("invalid session string")
                     else:
                         audit_logger.debug(
                             f"[SessionCheck] +{clean_phone} connect failed: {conn_err}"
@@ -4114,13 +4126,13 @@ async def _audit_single_account(account_doc: dict) -> Optional[bool]:
                         audit_logger.info(
                             f"[SessionCheck] +{clean_phone} invalid session string — skip"
                         )
-                        return None
+                        raise _AuditSkip("invalid session string")
                     else:
                         audit_logger.info(
                             f"[SessionCheck] +{clean_phone} get_me skip: {type(e).__name__}: {e}"
                         )
                         await db.mark_account_checked_async(clean_phone)
-                        return None
+                        raise _AuditSkip(f"get_me failed: {type(e).__name__}: {e}")
                 else:
                     if me:
                         _last_auth_check[clean_phone] = time.time()
@@ -4138,7 +4150,7 @@ async def _audit_single_account(account_doc: dict) -> Optional[bool]:
                     audit_logger.info(
                         f"[SessionCheck] +{clean_phone} get_me empty — skip (not dead)"
                     )
-                    return None
+                    raise _AuditSkip("get_me empty (not dead)")
 
 
     except AuthKeyDuplicatedError as e:
@@ -4156,12 +4168,14 @@ async def _audit_single_account(account_doc: dict) -> Optional[bool]:
         )
         db.set_account_state(clean_phone, AccountStatus.AUTH_KEY_DUPLICATED)
 
+    except _AuditSkip:
+        raise
     except SessionAlreadyOwnedError:
         # The account became owned (worker or login reservation) between the
         # pre-checks and the acquire. SessionAlreadyOwnedError is a BUSY/skip
         # condition — it must NEVER escalate into an account failure.
         audit_logger.debug(f"🔒 Account +{clean_phone} owned at acquire time. Skipping audit (busy).")
-        return None
+        raise _AuditSkip("busy (owned at acquire)")
 
     except (UserDeactivatedError, UserDeactivatedBanError) as e:
         reason_failed = f"Account Terminated: {e}"
@@ -4174,24 +4188,24 @@ async def _audit_single_account(account_doc: dict) -> Optional[bool]:
             raise _AuditNoProxy(str(e))
         audit_logger.debug(f"🌐 Transient network error for +{clean_phone}")
         await db.mark_account_checked_async(clean_phone)
-        return None
+        raise _AuditSkip(f"network error: {e}")
     except FloodWaitError as e:
         audit_logger.debug(
             f"⏳ FloodWait {getattr(e, 'seconds', '?')}s for +{clean_phone}; skipping"
         )
-        return None
+        raise _AuditSkip(f"floodwait {getattr(e, 'seconds', '?')}s")
     except ValueError as e:
         if is_invalid_session_string_error(e):
             audit_logger.info(
                 f"[SessionCheck] +{clean_phone} invalid session string — skip"
             )
-            return None
+            raise _AuditSkip("invalid session string")
         audit_logger.info(f"[SessionCheck] +{clean_phone} ValueError skip: {e}")
-        return None
+        raise _AuditSkip(f"value error: {e}")
     except (asyncio.TimeoutError, OSError, ssl.SSLError):
         audit_logger.debug(f"🌐 Transient network error for +{clean_phone}")
         await db.mark_account_checked_async(clean_phone)
-        return None
+        raise _AuditSkip("timeout/network error")
     except Exception as e:
         if is_auth_key_collision(e):
             reason_failed = "AuthKeyDuplicatedError: Session key already in use"
@@ -4200,7 +4214,7 @@ async def _audit_single_account(account_doc: dict) -> Optional[bool]:
             audit_logger.info(
                 f"[SessionCheck] +{clean_phone} invalid session string — skip"
             )
-            return None
+            raise _AuditSkip("invalid session string")
         else:
             result = classify_exception(e)
             if result.is_quarantinable:
@@ -4211,7 +4225,7 @@ async def _audit_single_account(account_doc: dict) -> Optional[bool]:
                     f"{result.category.value}: {e}"
                 )
                 await db.mark_account_checked_async(clean_phone)
-                return None
+                raise _AuditSkip(f"transient: {result.category.value}")
 
     if reason_failed:
         audit_logger.critical(f"❌ Session +{clean_phone} is dead: {reason_failed}")
